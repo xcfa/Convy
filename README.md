@@ -1031,6 +1031,26 @@ npm ci
 npm run dev
 ```
 
+The UI also runs without Convy, on example data (`frontend/src/mocks`):
+
+```bash
+npm run dev:mock    # the whole UI on the Vite dev server; a page reload brings the data back
+npm run storybook   # every page and its states at http://127.0.0.1:6006
+```
+
+Both use the same fake backend: [MSW](https://mswjs.io) answers `/api/ui/*`, the sign-out and the
+sockets of the bot checks in the browser, and actions change its data. A request it has no answer
+for fails with an error in the console: add a handler to `src/mocks/handlers.ts`. A story changes
+the backend with the `mock` parameter. `npm run build-storybook` writes a static Storybook to
+`frontend/storybook-static`. The built UI contains nothing of this.
+
+The worker script `mocks-public/mockServiceWorker.js` belongs to the installed version of MSW.
+After an update of MSW, generate it again and commit it:
+
+```bash
+npx msw init mocks-public --no-save
+```
+
 The expression language is generated from an ANTLR grammar at build time; the build task
 downloads a JRE automatically the first time, so no separate Java installation is needed.
 

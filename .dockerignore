@@ -19,6 +19,7 @@
 **/node_modules
 # Built by the image's ui stage; a local build must not leak in.
 src/Convy/wwwroot
+frontend/storybook-static
 **/npm-debug.log
 **/obj
 **/secrets.dev.yaml

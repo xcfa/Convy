@@ -407,3 +407,6 @@ CLAUDE.md
 
 # Built web UI (frontend/ → npm run build)
 src/Convy/wwwroot/
+
+# Static Storybook (frontend/ → npm run build-storybook)
+frontend/storybook-static/
