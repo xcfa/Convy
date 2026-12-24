@@ -19,7 +19,7 @@ import type {
   WebhookList,
   WebhookTestResult,
 } from "../api";
-import { installedExtension } from "./data";
+import { installedExtension, type MockTable } from "./data";
 import { addLog, store } from "./store";
 
 const levels: Level[] = ["Verbose", "Debug", "Information", "Warning", "Error", "Fatal"];
@@ -100,6 +100,10 @@ function savedWebhook(id: number, input: WebhookInput): Webhook {
     events: input.events.length > 0 ? input.events : ["linked"],
     headers: input.headers.map((h) => ({ name: h.name, value: null })),
   };
+}
+
+function rowsOf(table: MockTable): unknown[][] {
+  return typeof table.rows === "function" ? table.rows(store.data) : table.rows;
 }
 
 function compare(a: unknown, b: unknown): number {
@@ -190,7 +194,7 @@ export const httpHandlers = [
   }),
 
   http.get("/api/ui/data", () =>
-    HttpResponse.json<DataTable[]>(store.data.tables.map((t) => ({ name: t.name, columns: t.columns, rows: t.rows.length }))),
+    HttpResponse.json<DataTable[]>(store.data.tables.map((t) => ({ name: t.name, columns: t.columns, rows: rowsOf(t).length }))),
   ),
 
   http.get("/api/ui/data/:table", ({ params, request }) => {
@@ -204,7 +208,7 @@ export const httpHandlers = [
     const offset = Number(query.get("offset") ?? 0);
     const limit = Number(query.get("limit") ?? 50);
 
-    let rows = table.rows.filter(
+    let rows = rowsOf(table).filter(
       (row) =>
         !text ||
         table.columns.some((c, i) => (c.kind === "text" || c.kind === "time") && String(row[i] ?? "").toLowerCase().includes(text)),
@@ -238,9 +242,11 @@ export const httpHandlers = [
     const input = (await request.json()) as WebhookInput;
     const problem = webhookProblem(input);
     if (problem) return refuse(problem);
-    const { webhooks } = store.data;
-    const webhook = savedWebhook(Math.max(0, ...webhooks.map((w) => w.id ?? 0)) + 1, input);
+    const { webhooks, webhookCreatedAt } = store.data;
+    const id = Math.max(0, ...webhooks.map((w) => w.id ?? 0)) + 1;
+    const webhook = savedWebhook(id, input);
     webhooks.push(webhook);
+    webhookCreatedAt[id] = new Date().toISOString();
     return HttpResponse.json(webhook);
   }),
 

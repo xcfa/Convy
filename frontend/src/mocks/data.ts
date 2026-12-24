@@ -27,8 +27,11 @@ const MARKER = "convy-example-data";
 export interface MockTable {
   name: string;
   columns: DataColumn[];
-  /** Newest first, as the server sends them without a sort. */
-  rows: unknown[][];
+  /**
+   * Newest first, as the server sends them without a sort. A function works them out per request, for a table whose
+   * content another page changes.
+   */
+  rows: unknown[][] | ((data: MockData) => unknown[][]);
 }
 
 /** Everything the fake backend answers from. Counts and the server's clock are worked out per request. */
@@ -39,6 +42,8 @@ export interface MockData {
   logs: LogEntry[];
   tables: MockTable[];
   webhooks: Webhook[];
+  /** By webhook id: only the database table shows it, the API does not. */
+  webhookCreatedAt: Record<number, string>;
   rules: RulesView;
   about: Omit<AboutInfo, "now">;
   sources: SourcesView;
@@ -65,14 +70,14 @@ export function secondsAgo(seconds: number): string {
 }
 
 export function createData(): MockData {
-  const jobs = createJobs();
   return {
     user: { name: "Robin Example", groups: ["media", MARKER], auth: "oidc" },
     status: createStatus(),
-    jobs,
+    jobs: createJobs(),
     logs: createLogs(),
-    tables: createTables(jobs),
+    tables: createTables(),
     webhooks: createWebhooks(),
+    webhookCreatedAt: { 1: secondsAgo(30 * day), 2: secondsAgo(9 * day) },
     rules: createRules(),
     about: createAbout(),
     sources: createSources(),
@@ -311,7 +316,7 @@ function createLogs(): LogEntry[] {
   }));
 }
 
-function createTables(jobs: Job[]): MockTable[] {
+function createTables(): MockTable[] {
   const titles = ["Clockwork Garden", "Paper Lanterns S01E0", "Glass Season - Track ", "Orbital Drift S02E0"];
   return [
     {
@@ -350,7 +355,7 @@ function createTables(jobs: Job[]): MockTable[] {
         { name: "Error", kind: "text" },
         { name: "CreatedAt", kind: "time" },
       ],
-      rows: jobs.map((j) => [
+      rows: ({ jobs }) => jobs.map((j) => [
         Number(j.job_id.slice(2)),
         j.provider,
         j.category,
@@ -386,10 +391,11 @@ function createTables(jobs: Job[]): MockTable[] {
         { name: "Enabled", kind: "bool" },
         { name: "CreatedAt", kind: "time" },
       ],
-      rows: [
-        [2, "Chat notifications", "https://chat.example.com/hooks/convy", false, secondsAgo(9 * day)],
-        [1, "Media workflow", "https://n8n.example.com/webhook/media", true, secondsAgo(30 * day)],
-      ],
+      // Webhooks of the configuration file have no id and no row.
+      rows: ({ webhooks, webhookCreatedAt }) =>
+        webhooks
+          .flatMap((w) => (w.id === null ? [] : [[w.id, w.name, w.url, w.enabled, webhookCreatedAt[w.id]]]))
+          .reverse(),
     },
   ];
 }
