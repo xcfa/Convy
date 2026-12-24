@@ -1,0 +1,47 @@
+name: Check pull request
+
+# The checks before a merge. The image is built and published after it (docker.yaml).
+on:
+  pull_request:
+
+concurrency:
+  group: pull-request-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build and test
+        run: dotnet test Convy.slnx -c Release
+        env:
+          # The secret when set, else the job's own token (docker.yaml).
+          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN || github.token }}
+
+  ui:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # As in the ui stage of src/Convy/Dockerfile.
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Check types and build
+        run: npm run build
