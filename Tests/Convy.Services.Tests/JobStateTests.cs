@@ -27,17 +27,44 @@ public class JobStateTests
 
     [Theory]
     [InlineData("downloading,queued,completed", JobStatus.Downloading)]
+    [InlineData("downloading,handed_off", JobStatus.Downloading)]
     [InlineData("stalled,queued", JobStatus.Stalled)]
     [InlineData("queued,placing", JobStatus.Queued)]
     [InlineData("placing,completed", JobStatus.Placing)]
+    [InlineData("placing,handed_off", JobStatus.Placing)]
+    [InlineData("processing,handed_off", JobStatus.Processing)]
+    [InlineData("processing,completed", JobStatus.Processing)]
+    [InlineData("handed_off,completed", JobStatus.HandedOff)]
     [InlineData("failed,downloading", JobStatus.Downloading)]
     [InlineData("completed,failed,cancelled", JobStatus.Failed)]
+    [InlineData("failed,processing_failed", JobStatus.Failed)]
+    [InlineData("completed,processing_failed", JobStatus.ProcessingFailed)]
+    [InlineData("cancelled,processing_failed", JobStatus.ProcessingFailed)]
     [InlineData("completed,cancelled", JobStatus.Cancelled)]
     [InlineData("completed,completed", JobStatus.Completed)]
     [InlineData("queued", JobStatus.Queued)]
     public void CombinesTheStatusesOfTheReleases(string statuses, JobStatus expected)
     {
         Assert.Equal(expected, JobState.Combine(statuses.Split(',').Select(JobStatusNames.Parse)));
+    }
+
+    [Fact]
+    public void StatusHelpersClassifyPostProcessingAndTerminalStates()
+    {
+        Assert.Equal("handed_off", JobStatus.HandedOff.ToName());
+        Assert.Equal("processing", JobStatus.Processing.ToName());
+        Assert.Equal("processing_failed", JobStatus.ProcessingFailed.ToName());
+
+        Assert.True(JobStatus.HandedOff.IsPostProcessing());
+        Assert.True(JobStatus.Processing.IsPostProcessing());
+        Assert.False(JobStatus.ProcessingFailed.IsPostProcessing());
+
+        Assert.False(JobStatus.HandedOff.IsTerminal());
+        Assert.False(JobStatus.Processing.IsTerminal());
+        Assert.True(JobStatus.ProcessingFailed.IsTerminal());
+        Assert.True(JobStatus.HandedOff.IsDownloadFinished());
+        Assert.True(JobStatus.Processing.IsDownloadFinished());
+        Assert.True(JobStatus.ProcessingFailed.IsDownloadFinished());
     }
 
     [Theory]
@@ -100,5 +127,43 @@ public class JobStateTests
         var releases = json.GetProperty("releases").EnumerateArray().ToList();
         Assert.Equal(["Fallen", "Soundtrack"], releases.Select(r => r.GetProperty("title").GetString()));
         Assert.Equal("/m/OST/Y", releases[1].GetProperty("path").GetString());
+    }
+
+    [Fact]
+    public void MixedMultiReleasePostProcessingScopesTargetPathAndPlacedFilesToPostProcessingReleases()
+    {
+        var singleMixed = JobState.From([
+            Release(7, "Album", JobStatus.HandedOff, "/data/processing/j_7/7", placed: ["01.flac"]) with
+            {
+                RuleInstruction = "Tag with beets.",
+                Destination = "/data/media/music/Album",
+            },
+            Release(8, "Movie", JobStatus.Completed, "/data/media/movies/Movie", rule: "movies", placed: ["movie.mkv"]),
+        ]);
+
+        Assert.Equal(JobStatus.HandedOff, singleMixed.Status);
+        Assert.Equal("/data/processing/j_7/7", singleMixed.TargetPath);
+        Assert.Equal(["01.flac"], singleMixed.PlacedFiles);
+        Assert.Equal("/data/media/music/Album", singleMixed.Destination);
+
+        var twoPostProcPlusCompleted = JobState.From([
+            Release(7, "Album 1", JobStatus.HandedOff, "/data/processing/j_7/7", placed: ["01.flac"]) with
+            {
+                RuleInstruction = "Tag with beets.",
+                Destination = "/data/media/music/Album 1",
+            },
+            Release(8, "Album 2", JobStatus.Processing, "/data/processing/j_7/8", placed: ["02.flac"]) with
+            {
+                RuleInstruction = "Tag with beets.",
+                Destination = "/data/media/music/Album 2",
+            },
+            Release(9, "Movie", JobStatus.Completed, "/data/media/movies/Movie", rule: "movies", placed: ["movie.mkv"]),
+        ]);
+
+        Assert.Equal(JobStatus.Processing, twoPostProcPlusCompleted.Status);
+        Assert.Equal("/data/processing/j_7", twoPostProcPlusCompleted.TargetPath);
+        Assert.Equal(["7/01.flac", "8/02.flac"], twoPostProcPlusCompleted.PlacedFiles);
+        Assert.Equal(3, twoPostProcPlusCompleted.Releases.Count);
+        Assert.Equal("/data/media/movies/Movie", twoPostProcPlusCompleted.Releases[2].TargetPath);
     }
 }

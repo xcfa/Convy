@@ -223,9 +223,11 @@ serilog:
 #   min_free_space_gb: 0         # space that must stay free in the download directory
 #   downloader_query_timeout_sec: 5  # per-call timeout when querying a downloader in get_jobs / get_job
 #   processing_path: /data/downloads/pending-processing
-#                                # jobs with an instruction are hard-linked into <processing_path>/<job_id>
-#                                # for an agent to process (same filesystem as the downloads); without it
-#                                # their files stay where the client put them
+#                                # jobs with an instruction are staged into <processing_path>/<job_id>
+#                                # (or <processing_path>/<job_id>/<release_id> for multi-release jobs) using
+#                                # CoW reflinks (Btrfs/XFS) with automatic copy fallback so seeding files are
+#                                # never modified in place; cleaned up automatically on complete/cancel.
+#                                # Without it, their files stay where the client put them.
 
 # webhooks:
 #   - name: Send anime to telegram

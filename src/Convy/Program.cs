@@ -337,6 +337,7 @@ public class Program
 		}
 
 		builder.Services.AddSingleton<GalleryApiService>();
+		builder.Services.AddSingleton<ProcessingApiService>();
 
 		// Sources are listed in the background, so pages and searches never wait for the providers.
 		builder.Services.AddSingleton<SourceRegistry>();
