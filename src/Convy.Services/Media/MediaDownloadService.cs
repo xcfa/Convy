@@ -37,17 +37,13 @@ public sealed class MediaDownloadService
     }
 
     /// <summary>
-    /// The <c>download</c> tool: either one result (<paramref name="resultId"/> with its
-    /// sub-path and patterns) or several (<paramref name="releases"/>), never both.
-    /// <paramref name="instruction"/> asks an agent to process the files after the download:
-    /// they are then handed off instead of placed (see <see cref="JobRecord.Instruction"/>).
+    /// Downloads one or more results as a single job (e.g. one film, or several albums).
+    /// Each release is prepared first (result, file selection, payload); a problem with any of
+    /// them rejects the request. <paramref name="instruction"/> asks an agent to process the
+    /// files after the download: they are then handed off instead of placed (see <see cref="JobRecord.Instruction"/>).
     /// </summary>
-    public Task<DownloadResponse> DownloadAsync(
+    public async Task<DownloadResponse> DownloadAsync(
         string categoryId,
-        string? resultId,
-        string? subpath,
-        IReadOnlyList<string>? include,
-        IReadOnlyList<string>? exclude,
         IReadOnlyList<DownloadRelease>? releases,
         string? instruction,
         CancellationToken cancellationToken)
@@ -55,51 +51,30 @@ public sealed class MediaDownloadService
         instruction = string.IsNullOrWhiteSpace(instruction) ? null : instruction.Trim();
         if (instruction is { Length: > JobInstructions.MaxLength })
         {
-            throw new ConvyRequestException($"The instruction is too long: at most {JobInstructions.MaxLength} characters.");
+            throw new ConvyRequestException(
+                ConvyErrorCode.InvalidArgument,
+                $"The instruction is too long: at most {JobInstructions.MaxLength} characters.",
+                new Dictionary<string, object?> { ["max_length"] = JobInstructions.MaxLength });
         }
 
-        if (releases is { Count: > 0 })
+        if (releases is not { Count: > 0 })
         {
-            if (resultId is not null || subpath is not null || include is { Count: > 0 } || exclude is { Count: > 0 })
-            {
-                throw new ConvyRequestException(
-                    "Pass either result_id (with subpath, include, exclude) or releases, not both; each release has its own.");
-            }
-
-            return DownloadAsync(categoryId, releases, instruction, cancellationToken);
-        }
-
-        return string.IsNullOrWhiteSpace(resultId)
-            ? throw new ConvyRequestException("Pass result_id, or releases to download several results as one job.")
-            : DownloadAsync(categoryId, [new DownloadRelease(resultId, subpath, include, exclude)], instruction, cancellationToken);
-    }
-
-    /// <summary>Downloads one result as a job with one release.</summary>
-    public Task<DownloadResponse> DownloadAsync(
-        string resultId,
-        string categoryId,
-        string? subpath,
-        IReadOnlyList<string>? include,
-        IReadOnlyList<string>? exclude,
-        CancellationToken cancellationToken) =>
-        DownloadAsync(categoryId, [new DownloadRelease(resultId, subpath, include, exclude)], null, cancellationToken);
-
-    /// <summary>
-    /// Downloads several results as one job (e.g. several albums). Each release is prepared
-    /// first (result, file selection, payload); a problem with any of them rejects the request.
-    /// </summary>
-    public async Task<DownloadResponse> DownloadAsync(
-        string categoryId, IReadOnlyList<DownloadRelease> releases, string? instruction, CancellationToken cancellationToken)
-    {
-        if (releases.Count == 0)
-        {
-            throw new ConvyRequestException("Nothing to download: pass result_id or releases.");
+            throw new ConvyRequestException(
+                ConvyErrorCode.InvalidArgument,
+                "Nothing to download: releases must contain at least one release.");
         }
 
         var category = _catalog.Get(categoryId);
         var requests = new List<StartJobRequest>(releases.Count);
         foreach (var release in releases)
         {
+            if (release is null || string.IsNullOrWhiteSpace(release.ResultId))
+            {
+                throw new ConvyRequestException(
+                    ConvyErrorCode.InvalidArgument,
+                    "Each release must specify a non-empty result_id.");
+            }
+
             // With several releases every message says which one it is about.
             var prefix = releases.Count > 1 ? $"{release.ResultId}: " : string.Empty;
             try
@@ -108,7 +83,7 @@ public sealed class MediaDownloadService
             }
             catch (ConvyRequestException ex) when (prefix.Length > 0)
             {
-                throw new ConvyRequestException(prefix + ex.Message, ex);
+                throw new ConvyRequestException(ex.Code, prefix + ex.Message, ex, ex.Details);
             }
         }
 
@@ -143,21 +118,29 @@ public sealed class MediaDownloadService
     {
         if (!SubpathValidator.TryValidate(release.Subpath, out _, out var subpathError))
         {
-            throw new ConvyRequestException(subpathError!);
+            throw new ConvyRequestException(
+                ConvyErrorCode.InvalidSubpath,
+                subpathError!,
+                new Dictionary<string, object?> { ["subpath"] = release.Subpath });
         }
 
         var result = await _listings.GetResultAsync(release.ResultId, cancellationToken).ConfigureAwait(false);
         var source = await _registry.FindAsync(result.SourceId, cancellationToken).ConfigureAwait(false)
-                     ?? throw new ConvyRequestException($"Source '{result.SourceId}' of this result is no longer available.");
+                     ?? throw new ConvyRequestException(
+                         ConvyErrorCode.SourceUnavailable,
+                         $"Source '{result.SourceId}' of this result is no longer available.",
+                         new Dictionary<string, object?> { ["source_id"] = result.SourceId });
 
         var include = release.Include;
         var exclude = release.Exclude;
         var hasPatterns = include is { Count: > 0 } || exclude is { Count: > 0 };
         var listing = hasPatterns
-            ? await _listings.GetListingAsync(result, cancellationToken).ConfigureAwait(false)
+            ? await _listings.GetListingAsync(result, progress: null, cancellationToken).ConfigureAwait(false)
               ?? throw new ConvyRequestException(
+                  ConvyErrorCode.FileListTimeout,
                   "The file list of this result could not be obtained in time, so include/exclude cannot be applied. " +
-                  "Download it without include/exclude to get every file, or pick another result.")
+                  "Download it without include/exclude to get every file, or pick another result.",
+                  new Dictionary<string, object?> { ["result_id"] = result.Id })
             : await _cache.GetListingAsync(result.Id, cancellationToken).ConfigureAwait(false);
 
         var selected = hasPatterns ? FileSelector.Select(listing!.Files, include, exclude) : listing?.Files;
@@ -183,6 +166,8 @@ public sealed class MediaDownloadService
             fileCount = best is null ? 0 : 1;
         }
 
+        var releaseMetadata = MergeMetadata(result.Properties, (payload as GalleryPayload)?.Metadata);
+
         return new StartJobRequest
         {
             Payload = payload,
@@ -198,7 +183,31 @@ public sealed class MediaDownloadService
             OriginUrl = result.InfoUrl,
             OriginQuery = result.MatchedQueries.FirstOrDefault(),
             Instruction = instruction,
+            Metadata = releaseMetadata,
         };
+    }
+
+    private static IReadOnlyDictionary<string, string>? MergeMetadata(
+        IReadOnlyDictionary<string, string>? cached,
+        IReadOnlyDictionary<string, string>? resolved)
+    {
+        if (cached is not { Count: > 0 })
+        {
+            return resolved is { Count: > 0 } ? resolved : null;
+        }
+
+        if (resolved is not { Count: > 0 })
+        {
+            return cached;
+        }
+
+        var merged = new Dictionary<string, string>(cached, StringComparer.Ordinal);
+        foreach (var (key, value) in resolved)
+        {
+            merged[key] = value;
+        }
+
+        return merged;
     }
 
     private async Task<DownloadPayload> ResolveAsync(IContentSource source, CachedResult result, CancellationToken cancellationToken)
@@ -214,11 +223,18 @@ public sealed class MediaDownloadService
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new ConvyRequestException($"{source.Name} did not provide the download within {timeout.TotalSeconds:0} s.");
+            throw new ConvyRequestException(
+                ConvyErrorCode.SourceTimeout,
+                $"{source.Name} did not provide the download within {timeout.TotalSeconds:0} s.",
+                new Dictionary<string, object?> { ["source_id"] = source.Id });
         }
         catch (SourceException ex)
         {
-            throw new ConvyRequestException($"{source.Name} could not provide the download: {ex.Message}", ex);
+            throw new ConvyRequestException(
+                ConvyErrorCode.SourceError,
+                $"{source.Name} could not provide the download: {ex.Message}",
+                ex,
+                new Dictionary<string, object?> { ["source_id"] = source.Id });
         }
     }
 }

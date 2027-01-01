@@ -34,10 +34,12 @@ internal sealed class FilterExpressionBuilder : TorrentFilterBaseVisitor<IExpres
 
     public override IExpression VisitComparisonPredicate(TorrentFilterParser.ComparisonPredicateContext context)
     {
-        var name = context.property().GetText();
-        var prop = Resolve(name);
+        var prop = Resolve(context.property());
         var op = ParseOperator(context.comparator().GetText());
         var literal = ReadLiteral(context.value());
+
+        if (prop.IsDynamic)
+            return BuildDynamicComparison(prop.Name, op, literal);
 
         return prop.Kind switch
         {
@@ -58,29 +60,110 @@ internal sealed class FilterExpressionBuilder : TorrentFilterBaseVisitor<IExpres
         };
     }
 
-    public override IExpression VisitContainsPredicate(TorrentFilterParser.ContainsPredicateContext context)
+    public override IExpression VisitMethodPredicate(TorrentFilterParser.MethodPredicateContext context)
     {
-        var name = context.property().GetText();
-        var prop = Resolve(name);
+        var prop = Resolve(context.property());
+        var method = context.IDENTIFIER().GetText();
+        var value = ReadLiteral(context.value()).AsString();
 
-        if (prop.Kind != PropertyKind.Collection)
-            throw new FilterParseException(
-                $"'.Contains(...)' is only valid on list properties; '{prop.Name}' is {prop.Kind}.");
-
-        return new ContainsExpression(prop.Name, ReadLiteral(context.value()).AsString());
+        return method switch
+        {
+            "Contains" => BuildContains(prop, value),
+            "StartsWith" => BuildTextMethod(prop, method, name => new StartsWithExpression(name, value)),
+            "EndsWith" => BuildTextMethod(prop, method, name => new EndsWithExpression(name, value)),
+            "Matches" => BuildMatches(prop, value),
+            _ => throw new FilterParseException(
+                $"Unknown method '{method}' on property '{prop.Name}'. " +
+                "Supported methods: Contains, StartsWith, EndsWith, Matches."),
+        };
     }
 
     // ---------------------------------------------------------------- helpers
 
-    private static RuleProperty Resolve(string name) =>
-        RuleProperties.Find(name)
-        ?? throw new FilterParseException($"Unknown property '{name}'.");
+    private static IExpression BuildDynamicComparison(string propertyName, ComparisonOperator op, LiteralToken literal)
+    {
+        if (!op.IsEquality())
+            return new NumericCompareExpression(propertyName, op, ParseNumber(propertyName, literal));
 
-    private static ComparisonOperator RequireEquality(RuleProperty prop, ComparisonOperator op)
+        return literal.Kind switch
+        {
+            LiteralKind.Bool => new BoolCompareExpression(propertyName, op, ParseBool(propertyName, literal)),
+            LiteralKind.Number => new NumericCompareExpression(propertyName, op, ParseNumber(propertyName, literal)),
+            _ => new StringCompareExpression(propertyName, op, literal.AsString()),
+        };
+    }
+
+    private static IExpression BuildContains(ResolvedProperty prop, string value)
+    {
+        if (prop.IsDynamic)
+            return new ContainsExpression(prop.Name, value, ContainsTarget.Auto);
+
+        return prop.Kind switch
+        {
+            PropertyKind.Collection => new ContainsExpression(prop.Name, value, ContainsTarget.Collection),
+            PropertyKind.Text => new ContainsExpression(prop.Name, value, ContainsTarget.Text),
+            _ => throw new FilterParseException(
+                $"'.Contains(...)' is only valid on text or list properties; '{prop.Name}' is {prop.Kind}."),
+        };
+    }
+
+    private static IExpression BuildTextMethod(
+        ResolvedProperty prop, string method, Func<string, IExpression> factory)
+    {
+        if (prop.IsDynamic || prop.Kind == PropertyKind.Text)
+            return factory(prop.Name);
+
+        throw new FilterParseException(
+            $"'.{method}(...)' is only valid on text properties; '{prop.Name}' is {prop.Kind}.");
+    }
+
+    private static IExpression BuildMatches(ResolvedProperty prop, string pattern)
+    {
+        if (!prop.IsDynamic && prop.Kind != PropertyKind.Text)
+        {
+            throw new FilterParseException(
+                $"'.Matches(...)' is only valid on text properties; '{prop.Name}' is {prop.Kind}.");
+        }
+
+        try
+        {
+            return new RegexMatchExpression(prop.Name, pattern);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new FilterParseException(
+                $"Invalid regular expression '{pattern}' in '{prop.Name}.Matches(...)': {ex.Message}", ex);
+        }
+    }
+
+    private static ResolvedProperty Resolve(TorrentFilterParser.PropertyContext context)
+    {
+        var ids = context.IDENTIFIER();
+        if (ids.Length == 2)
+        {
+            var prefix = ids[0].GetText();
+            var key = ids[1].GetText();
+            if (!string.Equals(prefix, "Meta", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new FilterParseException(
+                    $"Unknown property '{prefix}.{key}'. Dynamic properties must use the '{RuleProperties.MetaPrefix}' prefix.");
+            }
+
+            return new ResolvedProperty(RuleProperties.MetaPrefix + key, null, IsDynamic: true);
+        }
+
+        var name = ids[0].GetText();
+        var prop = RuleProperties.Find(name)
+            ?? throw new FilterParseException($"Unknown property '{name}'.");
+
+        return new ResolvedProperty(prop.Name, prop.Kind, IsDynamic: false);
+    }
+
+    private static ComparisonOperator RequireEquality(ResolvedProperty prop, ComparisonOperator op)
     {
         if (!op.IsEquality())
             throw new FilterParseException(
-                $"Operator '{op.ToSymbol()}' is not valid for the {prop.Kind.ToString().ToLowerInvariant()} " +
+                $"Operator '{op.ToSymbol()}' is not valid for the {prop.Kind!.Value.ToString().ToLowerInvariant()} " +
                 $"property '{prop.Name}'; only == and != are allowed.");
         return op;
     }
@@ -131,7 +214,10 @@ internal sealed class FilterExpressionBuilder : TorrentFilterBaseVisitor<IExpres
         throw new FilterParseException($"Unrecognised value '{value.GetText()}'.");
     }
 
-    /// <summary>Strips the surrounding quotes and resolves <c>\"</c> / <c>\\</c> escapes.</summary>
+    /// <summary>
+    /// Strips the surrounding quotes and resolves <c>\"</c> / <c>\\</c> escapes while preserving
+    /// other backslash sequences (such as regex escapes <c>\d</c>, <c>\.</c>, <c>\[</c>).
+    /// </summary>
     private static string Unescape(string quoted)
     {
         // quoted always includes the leading and trailing double quote.
@@ -143,7 +229,7 @@ internal sealed class FilterExpressionBuilder : TorrentFilterBaseVisitor<IExpres
         for (var i = 0; i < inner.Length; i++)
         {
             var c = inner[i];
-            if (c == '\\' && i + 1 < inner.Length)
+            if (c == '\\' && i + 1 < inner.Length && inner[i + 1] is '"' or '\\')
             {
                 i++;
                 sb.Append(inner[i]);
@@ -158,6 +244,8 @@ internal sealed class FilterExpressionBuilder : TorrentFilterBaseVisitor<IExpres
     }
 
     private enum LiteralKind { Bool, Number, String, Word }
+
+    private readonly record struct ResolvedProperty(string Name, PropertyKind? Kind, bool IsDynamic);
 
     private readonly record struct LiteralToken(LiteralKind Kind, string Text)
     {

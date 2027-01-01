@@ -203,6 +203,7 @@ public sealed class EfJobStore : IJobStore
         entry.SourceId = job.SourceId;
         entry.OriginUrl = job.OriginUrl;
         entry.OriginQuery = job.OriginQuery;
+        entry.MetadataJson = job.Metadata is { Count: > 0 } ? JsonSerializer.Serialize(job.Metadata) : null;
         entry.Rule = job.Rule;
         entry.TargetPath = job.TargetPath;
         entry.Error = job.Error;
@@ -251,6 +252,9 @@ public sealed class EfJobStore : IJobStore
         SourceId = entry.SourceId,
         OriginUrl = entry.OriginUrl,
         OriginQuery = entry.OriginQuery,
+        Metadata = entry.MetadataJson is null
+            ? null
+            : JsonSerializer.Deserialize<Dictionary<string, string>>(entry.MetadataJson),
         Status = JobStatusNames.Parse(entry.Status),
         Rule = entry.Rule,
         TargetPath = entry.TargetPath,

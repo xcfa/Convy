@@ -8,14 +8,18 @@
 #   names filter.
 # condition — the filter DSL:
 #   comparisons:  Size > 100      Ratio >= 1.5      Category == Movies
-#   booleans:     AutoTmmEnabled == true
-#   membership:   Tags.Contains(Test)
+#   booleans:     AutoTmmEnabled == true            Nsfw == false
+#   membership:   Tags.Contains(Test)               Authors.Contains("Jane Doe")
+#   strings:      Name.Contains("1080p")            Name.StartsWith("[Sub]")
+#                 Name.EndsWith(".mkv")             Name.Matches("S\d{2}E\d{2}")
+#   metadata:     Language == "en"                  Rating >= 4.5
+#                 Meta.customKey == "value"         (arbitrary extension metadata)
 #   logic:        &&   ||   !   ( )
-#   strings:      bare words, or "quoted when they contain spaces"
+#   values:       bare words, or "quoted when they contain spaces"
 #   durations are seconds, timestamps unix-seconds, State matches its name
-#   Provider is the downloader that owns the item: qbittorrent or slskd
+#   Provider is the downloader that owns the item: qbittorrent, slskd, opds, gallery
 #   a rule that references a property the item lacks (e.g. Ratio or Tags on a
-#   Soulseek download) is skipped as a whole for that item
+#   Soulseek download, or Meta.<key> without metadata) is skipped as a whole for that item
 #
 # path — destination directory. It must be on the SAME filesystem as the torrent's
 # save path (hard links cannot cross filesystems).
