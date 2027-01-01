@@ -78,8 +78,13 @@ public sealed class WebhookConfigSource : IDisposable
             {
                 lock (_gate)
                 {
-                    if (_usesReloadToken && version > _loadedVersion)
+                    if (_usesReloadToken)
                     {
+                        if (version <= _loadedVersion)
+                        {
+                            return _lastGood;
+                        }
+
                         _loadedVersion = version;
                     }
 
@@ -107,6 +112,11 @@ public sealed class WebhookConfigSource : IDisposable
     {
         lock (_gate)
         {
+            if (_usesReloadToken && version <= _loadedVersion)
+            {
+                return _lastGood;
+            }
+
             if (!_usesReloadToken && ReferenceEquals(raw, _lastRaw))
             {
                 _lastError = null;
@@ -132,7 +142,7 @@ public sealed class WebhookConfigSource : IDisposable
                 }
             }
 
-            if (_usesReloadToken && version > _loadedVersion)
+            if (_usesReloadToken)
             {
                 _loadedVersion = version;
             }

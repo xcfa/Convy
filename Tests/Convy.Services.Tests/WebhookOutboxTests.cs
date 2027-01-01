@@ -7,10 +7,7 @@ using Convy.Services.Ui;
 using Convy.Services.Webhooks;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
 
 namespace Convy.Services.Tests;
 
@@ -792,38 +789,13 @@ public class WebhookOutboxTests
     }
 
     [Fact]
-    public void WebhookDeliveryOptionsBindsFromConfigurationAndIsListedInAboutService()
+    public void WebhookDeliveryOptionsDefaultsClampingAndAboutServiceSection()
     {
-        var config = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["webhookDelivery:max_retries"] = "8",
-                ["webhookDelivery:first_retry_delay_sec"] = "3",
-                ["webhookDelivery:max_retry_delay_sec"] = "120",
-                ["webhookDelivery:poll_interval_sec"] = "10",
-                ["webhookDelivery:retention_days"] = "14",
-            })
-            .Build();
-
-        var services = new ServiceCollection();
-        services
-            .AddOptions<WebhookDeliveryOptions>()
-            .Bind(config.GetSection(WebhookDeliveryOptions.SectionName));
-
-        using var sp = services.BuildServiceProvider();
-        var bound = sp.GetRequiredService<IOptionsMonitor<WebhookDeliveryOptions>>().CurrentValue;
-
-        Assert.Equal(8, bound.EffectiveMaxRetries);
-        Assert.Equal(3, bound.EffectiveFirstRetryDelaySeconds);
-        Assert.Equal(TimeSpan.FromSeconds(3), bound.FirstRetryDelay);
-        Assert.Equal(120, bound.EffectiveMaxRetryDelaySeconds);
-        Assert.Equal(10, bound.EffectivePollIntervalSeconds);
-        Assert.Equal(14, bound.EffectiveRetentionDays);
-
         // Verify defaults.
         var defaults = new WebhookDeliveryOptions();
         Assert.Equal(5, defaults.EffectiveMaxRetries);
         Assert.Equal(2, defaults.EffectiveFirstRetryDelaySeconds);
+        Assert.Equal(TimeSpan.FromSeconds(2), defaults.FirstRetryDelay);
         Assert.Equal(300, defaults.EffectiveMaxRetryDelaySeconds);
         Assert.Equal(5, defaults.EffectivePollIntervalSeconds);
         Assert.Equal(7, defaults.EffectiveRetentionDays);

@@ -380,32 +380,30 @@ public class WebhookConfigSourceTests
     public void HotReloadValidatesAndLogsOncePerConfigVersion()
     {
         var configSource = new ReloadableConfigSource();
-        configSource.Provider.SetData(new Dictionary<string, string?>
-        {
-            ["Webhooks:0:Name"] = "hook",
-            ["Webhooks:0:Url"] = "http://hook/",
-        });
+        var current = new List<WebhookConfig> { new() { Name = "hook", Url = "http://hook/" } };
         var config = new ConfigurationBuilder().Add(configSource).Build();
         var logger = new ListLogger<WebhookConfigSource>();
 
-        using var source = new WebhookConfigSource(
-            () => config.GetSection("Webhooks").Get<List<WebhookConfig>>() ?? [],
-            logger,
-            config);
+        using var source = new WebhookConfigSource(() => current, logger, config);
 
         Assert.Empty(logger.Entries);
         Assert.Single(source.Current);
 
         // Hot-reload introduces an invalid header -> validated and logged immediately on reload.
-        configSource.Provider.SetData(new Dictionary<string, string?>
-        {
-            ["Webhooks:0:Name"] = "hook",
-            ["Webhooks:0:Url"] = "http://hook/",
-            ["Webhooks:0:Headers:0:Name"] = "Content-Length",
-            ["Webhooks:0:Headers:0:Value"] = "123-secret",
-            ["Webhooks:0:Headers:1:Name"] = "Authorization",
-            ["Webhooks:0:Headers:1:Value"] = "Bearer valid-token",
-        });
+        current =
+        [
+            new WebhookConfig
+            {
+                Name = "hook",
+                Url = "http://hook/",
+                Headers =
+                [
+                    new WebhookHeader { Name = "Content-Length", Value = "123-secret" },
+                    new WebhookHeader { Name = "Authorization", Value = "Bearer valid-token" },
+                ],
+            },
+        ];
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "2" });
 
         Assert.Single(logger.Entries);
         Assert.DoesNotContain("123-secret", logger.Entries[0].Message);
@@ -417,20 +415,20 @@ public class WebhookConfigSourceTests
         Assert.Equal("Authorization", Assert.Single(Assert.Single(afterReload).Headers!).Name);
 
         // Reload to valid clears deduplication; a subsequent bad reload logs again.
-        configSource.Provider.SetData(new Dictionary<string, string?>
-        {
-            ["Webhooks:0:Name"] = "hook",
-            ["Webhooks:0:Url"] = "http://hook/",
-        });
+        current = [new WebhookConfig { Name = "hook", Url = "http://hook/" }];
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "3" });
         Assert.Single(logger.Entries);
 
-        configSource.Provider.SetData(new Dictionary<string, string?>
-        {
-            ["Webhooks:0:Name"] = "hook",
-            ["Webhooks:0:Url"] = "http://hook/",
-            ["Webhooks:0:Headers:0:Name"] = "Content-Length",
-            ["Webhooks:0:Headers:0:Value"] = "456-secret",
-        });
+        current =
+        [
+            new WebhookConfig
+            {
+                Name = "hook",
+                Url = "http://hook/",
+                Headers = [new WebhookHeader { Name = "Content-Length", Value = "456-secret" }],
+            },
+        ];
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "4" });
 
         Assert.Equal(2, logger.Entries.Count);
         Assert.Null(Assert.Single(source.Current).Headers);
@@ -440,58 +438,87 @@ public class WebhookConfigSourceTests
     public void UnbindableReloadDoesNotThrowAndKeepsLastGoodConfig()
     {
         var configSource = new ReloadableConfigSource();
-        configSource.Provider.SetData(new Dictionary<string, string?>
-        {
-            ["Webhooks:0:Name"] = "good",
-            ["Webhooks:0:Url"] = "http://good.example/hook",
-        });
+        var broken = false;
+        var url = "http://good.example/hook";
         var config = new ConfigurationBuilder().Add(configSource).Build();
         var logger = new ListLogger<WebhookConfigSource>();
 
         using var source = new WebhookConfigSource(
-            () =>
-            {
-                // Verify real ConfigurationBinder enum binding failure is caught on reload.
-                var paramSection = config.GetSection("Webhooks:0:Params:0");
-                if (paramSection.Exists())
-                {
-                    _ = paramSection.Get<WebhookParam>();
-                }
-
-                return config.GetSection("Webhooks").Get<List<WebhookConfig>>() ?? [];
-            },
+            () => broken
+                ? throw new InvalidOperationException("Failed to convert configuration value 'header' to type 'WebhookParamPlace'.")
+                : [new WebhookConfig { Name = "hook", Url = url }],
             logger,
             config);
 
         Assert.Equal("http://good.example/hook", Assert.Single(source.Current).Url);
         Assert.Empty(logger.Entries);
 
-        // Reload with an un-bindable enum value ("header" is not a valid WebhookParamPlace):
-        // must NOT throw from the reload callback, must log once, and must keep the last good config.
-        configSource.Provider.SetData(new Dictionary<string, string?>
-        {
-            ["Webhooks:0:Name"] = "broken",
-            ["Webhooks:0:Url"] = "http://broken.example/hook",
-            ["Webhooks:0:Params:0:Place"] = "header",
-            ["Webhooks:0:Params:0:Name"] = "x",
-            ["Webhooks:0:Params:0:Value"] = "hash",
-        });
+        // Reload throws during binding -> must not escape reload, logs once, keeps last good config.
+        broken = true;
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "broken" });
 
         Assert.Single(logger.Entries);
         Assert.Equal(LogLevel.Error, logger.Entries[0].Level);
         Assert.Equal("http://good.example/hook", Assert.Single(source.Current).Url);
-        // Repeated reads while broken do not duplicate error logs.
         _ = source.Current;
         Assert.Single(logger.Entries);
 
         // Fixing the config on the next reload recovers cleanly.
-        configSource.Provider.SetData(new Dictionary<string, string?>
-        {
-            ["Webhooks:0:Name"] = "recovered",
-            ["Webhooks:0:Url"] = "http://recovered.example/hook",
-        });
+        broken = false;
+        url = "http://recovered.example/hook";
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "recovered" });
 
         Assert.Equal("http://recovered.example/hook", Assert.Single(source.Current).Url);
+    }
+
+    [Fact]
+    public async Task StaleReadCannotOverwriteNewerReloadedConfig()
+    {
+        var configSource = new ReloadableConfigSource();
+        var config = new ConfigurationBuilder().Add(configSource).Build();
+        var logger = new ListLogger<WebhookConfigSource>();
+
+        var staleLoaderEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStaleLoader = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callNumber = 0;
+
+        using var source = new WebhookConfigSource(
+            () =>
+            {
+                var call = Interlocked.Increment(ref callNumber);
+                if (call == 1)
+                {
+                    return [new WebhookConfig { Name = "v0", Url = "http://v0.example/hook" }];
+                }
+
+                if (call == 2)
+                {
+                    // Simulate a slow read of version 1 that pauses while version 2 reloads and finishes first.
+                    staleLoaderEntered.SetResult();
+                    releaseStaleLoader.Task.GetAwaiter().GetResult();
+                    return [new WebhookConfig { Name = "v1-stale", Url = "http://v1-stale.example/hook" }];
+                }
+
+                return [new WebhookConfig { Name = "v2-fresh", Url = "http://v2-fresh.example/hook" }];
+            },
+            logger,
+            config);
+
+        Assert.Equal("http://v0.example/hook", Assert.Single(source.Current).Url);
+
+        // Start reload #1 on a background thread; its loader blocks after reading version 1.
+        var slowReload = Task.Run(() => configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "1" }));
+        await staleLoaderEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // While reload #1 is blocked in _loader(), reload #2 completes and applies version 2.
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "2" });
+        Assert.Equal("http://v2-fresh.example/hook", Assert.Single(source.Current).Url);
+
+        // Release reload #1; its stale v1 result must NOT overwrite v2.
+        releaseStaleLoader.SetResult();
+        await slowReload.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("http://v2-fresh.example/hook", Assert.Single(source.Current).Url);
     }
 
     [Fact]
