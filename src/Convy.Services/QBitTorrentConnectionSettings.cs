@@ -1,41 +1,38 @@
-using System.ComponentModel.DataAnnotations;
 using Microsoft.Extensions.Options;
 
 namespace Convy.Services
 {
     public class QBitTorrentConnectionSettings
     {
-        public static TimeSpan MinSyncInterval { get; } = TimeSpan.FromSeconds(5);
-
-        [Required]
-        public required string Username { get; set; } = null!;
+        public string? Username { get; set; }
 
         public string? Password { get; set; }
 
-        [Required]
-        public required string Url { get; set; } = null!;
+        public string? Url { get; set; }
 
-        public TimeSpan SyncInterval { get; set; } = default!;
+        public bool IsConfigured => !string.IsNullOrWhiteSpace(Url);
     }
 
     public class ValidateQBitTorrentConnectionSettings : IValidateOptions<QBitTorrentConnectionSettings>
     {
         public ValidateOptionsResult Validate(string? name, QBitTorrentConnectionSettings options)
         {
-            var errors = new List<string>();
-
-            if (!Uri.TryCreate(options.Url, UriKind.Absolute, out _))
+            if (!options.IsConfigured)
             {
-                errors.Add("Url must be a valid absolute URI.");
+                return ValidateOptionsResult.Success;
             }
 
-            if (options.SyncInterval != TimeSpan.Zero
-                && options.SyncInterval < QBitTorrentConnectionSettings.MinSyncInterval)
+            var errors = new List<string>();
+
+            if (!Uri.TryCreate(options.Url, UriKind.Absolute, out var uri)
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
             {
-                errors.Add(
-                    $"SyncIntervalSeconds must be 0 (disabled) or >= " +
-                    $"{QBitTorrentConnectionSettings.MinSyncInterval}. " +
-                    $"Got {options.SyncInterval}.");
+                errors.Add("Url must be a valid HTTP or HTTPS absolute URI.");
+            }
+
+            if (string.IsNullOrWhiteSpace(options.Username))
+            {
+                errors.Add("Username is required when QBitTorrent:Url is configured.");
             }
 
             return errors.Count > 0

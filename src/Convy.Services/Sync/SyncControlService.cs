@@ -9,31 +9,31 @@ public sealed class SyncControlService : ISyncControlService
     private readonly IUserSettingsService _settingsService;
     private readonly ISyncTrigger _syncTrigger;
     private readonly IOptionsMonitor<UserSettings> _userSettings;
-    private readonly IOptions<QBitTorrentConnectionSettings> _connectionSettings;
+    private readonly IOptionsMonitor<SyncOptions> _syncOptions;
 
     public SyncControlService(
         IUserSettingsService settingsService,
         ISyncTrigger syncTrigger,
         IOptionsMonitor<UserSettings> userSettings,
-        IOptions<QBitTorrentConnectionSettings> connectionSettings)
+        IOptionsMonitor<SyncOptions> syncOptions)
     {
         _settingsService = settingsService;
         _syncTrigger = syncTrigger;
         _userSettings = userSettings;
-        _connectionSettings = connectionSettings;
+        _syncOptions = syncOptions;
     }
 
     /// <inheritdoc />
     public SyncStatusDto GetStatus()
     {
         var user = _userSettings.CurrentValue;
-        var defaults = _connectionSettings.Value;
+        var defaults = _syncOptions.CurrentValue;
 
         return new SyncStatusDto
         {
             AutoSyncEnabled = user.AutoSyncEnabled
-                              ?? defaults.SyncInterval > TimeSpan.Zero,
-            IntervalSeconds = (user.SyncInterval ?? defaults.SyncInterval).TotalSeconds,
+                              ?? defaults.Interval > TimeSpan.Zero,
+            IntervalSeconds = (user.SyncInterval ?? defaults.Interval).TotalSeconds,
             IsSyncing = _syncTrigger.IsSyncing,
         };
     }

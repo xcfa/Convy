@@ -108,7 +108,10 @@ public class Program
 		builder.Services
 			.AddOptions<QBitTorrentConnectionSettings>()
 			.Bind(builder.Configuration.GetSection("QBitTorrent"))
-			.ValidateDataAnnotations()
+			.ValidateOnStart();
+
+		builder.Services
+			.AddOptions<SyncOptions>()
 			.ValidateOnStart();
 
 		builder.Services
@@ -132,6 +135,9 @@ public class Program
 		builder.Services.AddSingleton<IClientIpValidator, ClientIpValidator>();
 
 		builder.Services.AddSingleton<IValidateOptions<QBitTorrentConnectionSettings>, ValidateQBitTorrentConnectionSettings>();
+		builder.Services.AddSingleton<IConfigureOptions<SyncOptions>, ConfigureSyncOptions>();
+		builder.Services.AddSingleton<IOptionsChangeTokenSource<SyncOptions>, SyncOptionsChangeTokenSource>();
+		builder.Services.AddSingleton<IValidateOptions<SyncOptions>, ValidateSyncOptions>();
 
 		var connectionString = builder.Configuration.GetConnectionString("SQLite");
 		var sqlitePragmaInterceptor = new SqlitePragmaConnectionInterceptor();
@@ -240,8 +246,13 @@ public class Program
 		builder.Services.AddSingleton(TimeProvider.System);
 
 		// Downloaders: each client sits behind IDownloader; the resolver picks one by protocol.
-		builder.Services.AddSingleton<IQBittorrentApi, QBittorrentApi>();
-		builder.Services.AddSingleton<IDownloader, QBittorrentDownloader>();
+		var qbitOptions = builder.Configuration.GetSection("QBitTorrent").Get<QBitTorrentConnectionSettings>()
+		                  ?? new QBitTorrentConnectionSettings();
+		if (qbitOptions.IsConfigured)
+		{
+			builder.Services.AddSingleton<IQBittorrentApi, QBittorrentApi>();
+			builder.Services.AddSingleton<IDownloader, QBittorrentDownloader>();
+		}
 		builder.Services.AddSingleton<IDownloaderResolver, DownloaderResolver>();
 
 		// slskd downloads what the slskd source extension finds; its connection is set here, for the downloader.
