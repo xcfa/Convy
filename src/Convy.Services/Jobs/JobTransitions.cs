@@ -1,4 +1,14 @@
+using Convy.Data.Context;
+
 namespace Convy.Services.Jobs;
+
+/// <summary>Result of applying a release transition inside a caller-owned transaction.</summary>
+/// <param name="Updated">The saved release, or <c>null</c> when another writer changed it first.</param>
+/// <param name="PendingEvent">
+/// The job status change to publish via <see cref="JobTransitions.PublishAsync"/> strictly after
+/// the transaction commits, or <c>null</c> when the combined job status did not change.
+/// </summary>
+public sealed record JobTransitionResult(JobRecord? Updated, JobStatusChange? PendingEvent);
 
 /// <summary>
 /// Saves release updates without overwriting concurrent writers and announces job status
@@ -35,6 +45,36 @@ public sealed class JobTransitions
         }
 
         return updated;
+    }
+
+    /// <summary>
+    /// Persists <paramref name="updated"/> on <paramref name="db"/> if <paramref name="current"/>
+    /// is still the stored state, and computes any resulting <see cref="JobStatusChange"/> inside
+    /// the same transaction without publishing it yet. Publish <see cref="JobTransitionResult.PendingEvent"/>
+    /// via <see cref="PublishAsync"/> strictly after the transaction commits.
+    /// </summary>
+    public async Task<JobTransitionResult> ApplyInTransactionAsync(
+        ConvyDbContext db, JobRecord current, JobRecord updated, CancellationToken cancellationToken)
+    {
+        if (updated == current)
+        {
+            return new JobTransitionResult(current, null);
+        }
+
+        var saved = await _store.TryUpdateAsync(db, updated, current.Status, cancellationToken).ConfigureAwait(false);
+        if (!saved)
+        {
+            return new JobTransitionResult(null, null);
+        }
+
+        if (updated.Status == current.Status)
+        {
+            return new JobTransitionResult(updated, null);
+        }
+
+        var releases = await _store.GetGroupAsync(db, updated.GroupId, cancellationToken).ConfigureAwait(false);
+        var pending = BuildReleaseChange(releases, updated, current.Status);
+        return new JobTransitionResult(updated, pending);
     }
 
     /// <summary>
@@ -75,6 +115,16 @@ public sealed class JobTransitions
     private async Task PublishReleaseChangeAsync(JobRecord release, JobStatus previous, CancellationToken cancellationToken)
     {
         var releases = await _store.GetGroupAsync(release.GroupId, cancellationToken).ConfigureAwait(false);
+        var change = BuildReleaseChange(releases, release, previous);
+        if (change is not null)
+        {
+            await _events.PublishAsync(change, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static JobStatusChange? BuildReleaseChange(
+        IReadOnlyList<JobRecord> releases, JobRecord release, JobStatus previous)
+    {
         if (releases.Count == 0)
         {
             releases = [release];
@@ -85,9 +135,6 @@ public sealed class JobTransitions
         var after = JobState.From(releases.Select(r => r.Id == release.Id ? release : r).ToList());
         var before = JobState.Combine(after.Releases.Select(r => r.Id == release.Id ? previous : r.Status));
 
-        if (after.Status != before)
-        {
-            await _events.PublishAsync(new JobStatusChange(after, before), cancellationToken).ConfigureAwait(false);
-        }
+        return after.Status != before ? new JobStatusChange(after, before) : null;
     }
 }

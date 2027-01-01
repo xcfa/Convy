@@ -35,9 +35,9 @@ public sealed class MediaDownloadServiceTests : IDisposable
                 """,
         };
         var fakeFs = new FakeFileSystem();
-        _jobs = new JobService(
+        _jobs = TestFactories.CreateJobService(
             new DownloaderResolver([_downloader, _books]), rules, store, new JobTransitions(store, new RecordingJobEvents()),
-            fakeFs, fakeFs, new StaticOptions<JobOptions>(new JobOptions()), _time, NullLogger<JobService>.Instance);
+            fakeFs, fakeFs, new StaticOptions<JobOptions>(new JobOptions()), _time);
 
         _downloader.OnAdd = p => FakeDownloader.Item(((TorrentPayload)p).InfoHash, DownloadState.Queued);
 

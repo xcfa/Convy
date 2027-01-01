@@ -61,7 +61,11 @@ public sealed class EfJobStore : IJobStore
     public async Task<IReadOnlyList<JobRecord>> GetGroupAsync(int groupId, CancellationToken cancellationToken)
     {
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        return await GetGroupAsync(db, groupId, cancellationToken).ConfigureAwait(false);
+    }
 
+    public async Task<IReadOnlyList<JobRecord>> GetGroupAsync(ConvyDbContext db, int groupId, CancellationToken cancellationToken)
+    {
         var entries = await db.Jobs.AsNoTracking()
             .Where(j => j.GroupId == groupId)
             .OrderBy(j => j.Id)
@@ -179,7 +183,12 @@ public sealed class EfJobStore : IJobStore
     public async Task<bool> TryUpdateAsync(JobRecord updated, JobStatus expectedStatus, CancellationToken cancellationToken)
     {
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        return await TryUpdateAsync(db, updated, expectedStatus, cancellationToken).ConfigureAwait(false);
+    }
 
+    public async Task<bool> TryUpdateAsync(
+        ConvyDbContext db, JobRecord updated, JobStatus expectedStatus, CancellationToken cancellationToken)
+    {
         var entry = await db.Jobs
             .FirstOrDefaultAsync(j => j.Id == updated.Id, cancellationToken)
             .ConfigureAwait(false);

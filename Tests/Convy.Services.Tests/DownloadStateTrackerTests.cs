@@ -1,3 +1,4 @@
+using Convy.Data.Context;
 using Convy.Services.Downloads;
 using Convy.Services.Tracking;
 using Xunit;
@@ -22,6 +23,9 @@ public class DownloadStateTrackerTests
                 Data[(s.Provider, s.ItemRef)] = s;
             return Task.CompletedTask;
         }
+
+        public Task UpsertAsync(ConvyDbContext db, IReadOnlyCollection<DownloadStateSnapshot> snapshots, CancellationToken ct) =>
+            UpsertAsync(snapshots, ct);
 
         public Task RemoveAsync(string provider, IReadOnlyCollection<string> itemRefs, CancellationToken ct)
         {
