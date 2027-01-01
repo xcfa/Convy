@@ -1,6 +1,7 @@
 using System;
 using System.Net.Http;
 using Convy.Services;
+using Convy.Services.Downloaders.BuiltIn;
 using Convy.Services.Downloaders.Gallery;
 using Convy.Services.Downloaders.Opds;
 using Convy.Services.Downloaders.QBittorrent;
@@ -57,16 +58,19 @@ public static class ConvyDownloadersExtensions
         var opdsDownloadsPath = string.IsNullOrWhiteSpace(opdsOptions.DownloadsPath) ? null : opdsOptions.DownloadsPath.Trim();
         if (opdsDownloadsPath is not null)
         {
-            services.AddSingleton<IOpdsDownloadStore, EfOpdsDownloadStore>();
+            services.AddSingleton<EfOpdsDownloadStore>();
+            services.AddSingleton<IOpdsDownloadStore>(sp => sp.GetRequiredService<EfOpdsDownloadStore>());
+            services.AddSingleton<IBuiltInDownloadStore<OpdsDownload>>(sp => sp.GetRequiredService<EfOpdsDownloadStore>());
             services.AddSingleton<OpdsDownloadQueue>();
             services.AddSingleton<OpdsDownloadRunner>();
+            services.AddSingleton<BuiltInDownloadRunnerBase<OpdsDownload>>(sp => sp.GetRequiredService<OpdsDownloadRunner>());
             services.AddSingleton<IDownloader>(sp => new OpdsDownloader(
                 opdsDownloadsPath,
                 sp.GetRequiredService<IOpdsDownloadStore>(),
                 sp.GetRequiredService<OpdsDownloadQueue>(),
                 sp.GetRequiredService<TimeProvider>(),
                 sp.GetRequiredService<ILogger<OpdsDownloader>>()));
-            services.AddHostedService<OpdsDownloadWorker>();
+            services.AddHostedService<BuiltInDownloadWorker<OpdsDownload>>();
         }
 
         // Galleries from source extensions are downloaded by Convy's own downloader into
@@ -76,18 +80,22 @@ public static class ConvyDownloadersExtensions
         var galleryDownloadsPath = string.IsNullOrWhiteSpace(galleryOptions.DownloadsPath) ? null : galleryOptions.DownloadsPath.Trim();
         if (galleryDownloadsPath is not null)
         {
-            services.AddSingleton<IGalleryDownloadStore, EfGalleryDownloadStore>();
+            services.AddSingleton<EfGalleryDownloadStore>();
+            services.AddSingleton<IGalleryDownloadStore>(sp => sp.GetRequiredService<EfGalleryDownloadStore>());
+            services.AddSingleton<IBuiltInDownloadStore<GalleryDownload>>(sp => sp.GetRequiredService<EfGalleryDownloadStore>());
             services.AddSingleton<GalleryDownloadQueue>();
             services.AddSingleton<GalleryDownloadRunner>();
+            services.AddSingleton<BuiltInDownloadRunnerBase<GalleryDownload>>(sp => sp.GetRequiredService<GalleryDownloadRunner>());
             services.AddSingleton<IDownloader>(sp => new GalleryDownloader(
                 galleryDownloadsPath,
                 sp.GetRequiredService<IGalleryDownloadStore>(),
                 sp.GetRequiredService<GalleryDownloadQueue>(),
                 sp.GetRequiredService<TimeProvider>(),
                 sp.GetRequiredService<ILogger<GalleryDownloader>>()));
-            services.AddHostedService<GalleryDownloadWorker>();
+            services.AddHostedService<BuiltInDownloadWorker<GalleryDownload>>();
         }
 
+        services.AddSingleton<IGalleryDownloadLookup>(sp => new GalleryDownloadLookup(sp.GetService<IGalleryDownloadStore>()));
         services.AddSingleton<GalleryApiService>();
 
         return services;

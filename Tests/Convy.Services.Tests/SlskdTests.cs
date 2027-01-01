@@ -306,4 +306,148 @@ public class SlskdDownloaderTests
 
         Assert.Single(http.Requests, r => r.Path.Contains("/batches/"));
     }
+
+    [Fact]
+    public async Task EvictsBatchDestinationsAbsentFromActiveTransfers()
+    {
+        var active = new List<SlskdTransfer> { T("01.flac", "InProgress", batch: RootBatch) };
+        var http = new FakeSlskd
+        {
+            Respond = (method, path, _) => (method, path) switch
+            {
+                ("GET", "/api/v0/transfers/downloads") => FakeSlskd.Json(
+                    $$"""[{"username":"bob","directories":[{"directory":"x","files":[{{string.Join(",", active.Select(TransferJson))}}]}]}]"""),
+                ("GET", var p) when p.EndsWith(RootBatch.ToString()) =>
+                    FakeSlskd.Json($$$"""{"id":"{{{RootBatch}}}","options":{"destination":"{{{SoulseekPaths.DestinationOf("bob", Dir, "")}}}"}}"""),
+                ("GET", var p) when p.EndsWith(DiscBatch.ToString()) =>
+                    FakeSlskd.Json($$$"""{"id":"{{{DiscBatch}}}","options":{"destination":"{{{SoulseekPaths.DestinationOf("bob", Dir, "CD2")}}}"}}"""),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            },
+        };
+        var downloader = Create(http);
+
+        // Poll 1: caches RootBatch.
+        await downloader.GetItemsAsync(CancellationToken.None);
+        Assert.Equal(1, http.Requests.Count(r => r.Path.EndsWith(RootBatch.ToString())));
+
+        // Poll 2: RootBatch is no longer in active transfers -> evicted.
+        active.Clear();
+        active.Add(T(@"CD2\01.flac", "InProgress", batch: DiscBatch));
+        await downloader.GetItemsAsync(CancellationToken.None);
+
+        // Poll 3: RootBatch returns -> must query slskd again.
+        active.Add(T("01.flac", "InProgress", batch: RootBatch));
+        await downloader.GetItemsAsync(CancellationToken.None);
+        Assert.Equal(2, http.Requests.Count(r => r.Path.EndsWith(RootBatch.ToString())));
+    }
+
+    [Fact]
+    public async Task EvictsBatchDestinationsPastTtl()
+    {
+        var http = Slskd(T("01.flac", "InProgress", batch: RootBatch));
+        var downloader = Create(http);
+
+        await downloader.GetItemsAsync(CancellationToken.None);
+        Assert.Equal(1, http.Requests.Count(r => r.Path.Contains("/batches/")));
+
+        _time.Now += TimeSpan.FromHours(5);
+        await downloader.GetItemsAsync(CancellationToken.None);
+        Assert.Equal(1, http.Requests.Count(r => r.Path.Contains("/batches/")));
+
+        _time.Now += TimeSpan.FromHours(1);
+        await downloader.GetItemsAsync(CancellationToken.None);
+        Assert.Equal(2, http.Requests.Count(r => r.Path.Contains("/batches/")));
+    }
+
+    [Fact]
+    public async Task EnforcesMaxBatchDestinationCacheSizeByEvictingOldest()
+    {
+        var batch1 = Guid.Parse("22222222-0000-0000-0000-000000000001");
+        var batch2 = Guid.Parse("22222222-0000-0000-0000-000000000002");
+        var batch3 = Guid.Parse("22222222-0000-0000-0000-000000000003");
+        var destination = SoulseekPaths.DestinationOf("bob", Dir, "");
+
+        var active = new List<SlskdTransfer>
+        {
+            T("01.flac", "InProgress", batch: batch1),
+            T("02.flac", "InProgress", batch: batch2),
+            T("03.flac", "InProgress", batch: batch3),
+        };
+        var http = new FakeSlskd
+        {
+            Respond = (method, path, _) =>
+            {
+                if (method == "GET" && path == "/api/v0/transfers/downloads")
+                {
+                    return FakeSlskd.Json(
+                        $$"""[{"username":"bob","directories":[{"directory":"x","files":[{{string.Join(",", active.Select(TransferJson))}}]}]}]""");
+                }
+
+                if (method == "GET" && path.Contains("/batches/"))
+                {
+                    _time.Now += TimeSpan.FromSeconds(1);
+                    return FakeSlskd.Json($$$"""{"id":"{{{path[(path.LastIndexOf('/') + 1)..]}}}","options":{"destination":"{{{destination}}}"}}""");
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            },
+        };
+
+        var downloader = new SlskdDownloader(
+            FakeSlskd.Client(http), _time, NullLogger<SlskdDownloader>.Instance,
+            batchDestinationTtl: TimeSpan.FromHours(6), maxBatchDestinations: 2);
+
+        // Poll 1: fetches batch1 (T+1), batch2 (T+2), batch3 (T+3 -> evicts oldest batch1).
+        await downloader.GetItemsAsync(CancellationToken.None);
+        Assert.Equal(1, http.Requests.Count(r => r.Path.EndsWith(batch1.ToString())));
+        Assert.Equal(1, http.Requests.Count(r => r.Path.EndsWith(batch2.ToString())));
+        Assert.Equal(1, http.Requests.Count(r => r.Path.EndsWith(batch3.ToString())));
+
+        // Poll 2 with only batch2 & batch3: both are still cached (0 new batch lookups).
+        active.RemoveAt(0);
+        await downloader.GetItemsAsync(CancellationToken.None);
+        Assert.Equal(1, http.Requests.Count(r => r.Path.EndsWith(batch2.ToString())));
+        Assert.Equal(1, http.Requests.Count(r => r.Path.EndsWith(batch3.ToString())));
+
+        // Poll 3 with batch1 again: batch1 was evicted, so it must be queried again.
+        active.Insert(0, T("01.flac", "InProgress", batch: batch1));
+        await downloader.GetItemsAsync(CancellationToken.None);
+        Assert.Equal(2, http.Requests.Count(r => r.Path.EndsWith(batch1.ToString())));
+    }
+
+    [Fact]
+    public async Task MissingBatchResponseIsDeduplicatedWithinOnePollAndNotCachedAcrossPolls()
+    {
+        var unknownBatch = Guid.Parse("33333333-0000-0000-0000-000000000001");
+        var destinationAvailable = false;
+        var transfers = new[]
+        {
+            T("01.flac", "InProgress", batch: unknownBatch),
+            T("02.flac", "InProgress", batch: unknownBatch),
+        };
+        var http = new FakeSlskd
+        {
+            Respond = (method, path, _) => (method, path) switch
+            {
+                ("GET", "/api/v0/transfers/downloads") => FakeSlskd.Json(
+                    $$"""[{"username":"bob","directories":[{"directory":"x","files":[{{string.Join(",", transfers.Select(TransferJson))}}]}]}]"""),
+                ("GET", var p) when p.EndsWith(unknownBatch.ToString()) => destinationAvailable
+                    ? FakeSlskd.Json($$$"""{"id":"{{{unknownBatch}}}","options":{"destination":"{{{SoulseekPaths.DestinationOf("bob", Dir, "")}}}"}}""")
+                    : new HttpResponseMessage(HttpStatusCode.NotFound),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            },
+        };
+        var downloader = Create(http);
+
+        // Poll 1: 404 is deduplicated across both transfers of the same batch, falling back to manual layout.
+        var first = Assert.Single(await downloader.GetItemsAsync(CancellationToken.None));
+        Assert.Equal(SoulseekPaths.ManualItemRef("bob", Dir), first.ItemRef);
+        Assert.Equal(1, http.Requests.Count(r => r.Path.EndsWith(unknownBatch.ToString())));
+
+        // Poll 2: batch destination is now available; since 404 was not cached, slskd is queried again.
+        destinationAvailable = true;
+        var second = Assert.Single(await downloader.GetItemsAsync(CancellationToken.None));
+        Assert.Equal(SoulseekPaths.ItemRef("bob", Dir), second.ItemRef);
+        Assert.Equal(2, http.Requests.Count(r => r.Path.EndsWith(unknownBatch.ToString())));
+    }
 }

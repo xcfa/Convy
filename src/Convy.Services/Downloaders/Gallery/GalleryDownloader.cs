@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Convy.Services.Diagnostics;
+using Convy.Services.Downloaders.BuiltIn;
 using Convy.Services.Downloads;
 using Convy.Sources;
 using Microsoft.Extensions.Logging;
@@ -13,29 +14,22 @@ namespace Convy.Services.Downloaders.Gallery;
 /// its pages through the source and zips them, and the sync cycle places the archive like any other download (the
 /// <c>Title</c> folder is the root a job's sub-path replaces). The same archive is what the REST API streams to Shizuka.
 /// </summary>
-public sealed class GalleryDownloader : IDownloader
+public sealed class GalleryDownloader : BuiltInDownloaderBase<GalleryDownload>
 {
-    private readonly string _downloadsPath;
-    private readonly IGalleryDownloadStore _store;
-    private readonly GalleryDownloadQueue _queue;
-    private readonly TimeProvider _timeProvider;
     private readonly ILogger<GalleryDownloader> _logger;
 
     public GalleryDownloader(
         string downloadsPath, IGalleryDownloadStore store, GalleryDownloadQueue queue, TimeProvider timeProvider, ILogger<GalleryDownloader> logger)
+        : base(downloadsPath, store, queue, timeProvider)
     {
-        _downloadsPath = downloadsPath;
-        _store = store;
-        _queue = queue;
-        _timeProvider = timeProvider;
         _logger = logger;
     }
 
-    public string Provider => DownloadProviders.Gallery;
+    public override string Provider => DownloadProviders.Gallery;
 
-    public Protocol Protocol => Protocol.Gallery;
+    public override Protocol Protocol => Protocol.Gallery;
 
-    public async Task<string> AddAsync(DownloadPayload payload, FileSelection selection, AddOptions options, CancellationToken cancellationToken)
+    public override async Task<string> AddAsync(DownloadPayload payload, FileSelection selection, AddOptions options, CancellationToken cancellationToken)
     {
         var gallery = Gallery(payload);
         if (!selection.IsAll)
@@ -44,8 +38,9 @@ public sealed class GalleryDownloader : IDownloader
         }
 
         var itemRef = GetItemRef(gallery);
-        var existing = await _store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
+        var existing = await Store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
         var folder = SafeName(gallery.Title);
+        var now = TimeProvider.GetUtcNow();
         var download = new GalleryDownload
         {
             ItemRef = itemRef,
@@ -54,12 +49,12 @@ public sealed class GalleryDownloader : IDownloader
             Title = gallery.Title,
             Folder = folder,
             FileName = folder + ".cbz",
-            SavePath = Path.Combine(_downloadsPath, SafeName(gallery.SourceId), Key(gallery.ContentId)),
+            SavePath = Path.Combine(DownloadsPath, SafeName(gallery.SourceId), Key(gallery.ContentId)),
             Category = options.Category,
             PagesTotal = gallery.PageCount,
-            State = GalleryDownloadState.Queued,
-            CreatedAt = existing?.CreatedAt ?? _timeProvider.GetUtcNow(),
-            UpdatedAt = _timeProvider.GetUtcNow(),
+            State = BuiltInDownloadState.Queued,
+            CreatedAt = existing?.CreatedAt ?? now,
+            UpdatedAt = now,
         };
 
         // A download of the same release that is running keeps running: a second record would race it for the folder.
@@ -70,77 +65,31 @@ public sealed class GalleryDownloader : IDownloader
         }
 
         // An archive of an earlier download that is still on disk is not fetched again.
-        if (existing is { State: GalleryDownloadState.Completed } && File.Exists(existing.ArchivePath))
+        if (existing is { State: BuiltInDownloadState.Completed } && File.Exists(existing.ArchivePath))
         {
             download = download with
             {
                 Folder = existing.Folder, FileName = existing.FileName, SavePath = existing.SavePath,
-                PagesTotal = existing.PagesTotal, PagesDone = existing.PagesDone, Bytes = existing.Bytes, State = GalleryDownloadState.Completed,
+                PagesTotal = existing.PagesTotal, PagesDone = existing.PagesDone, Bytes = existing.Bytes, State = BuiltInDownloadState.Completed,
             };
         }
 
         using var scope = LogScopes.Item(_logger, Provider, itemRef);
-        await _store.SaveAsync(download, cancellationToken).ConfigureAwait(false);
-        if (download.State != GalleryDownloadState.Completed)
+        await Store.SaveAsync(download, cancellationToken).ConfigureAwait(false);
+        if (download.State != BuiltInDownloadState.Completed)
         {
-            _queue.Enqueue(itemRef);
+            Queue.Enqueue(itemRef);
         }
 
         _logger.LogInformation("Queued {Title} from {Source}.", gallery.Title, gallery.SourceId);
         return itemRef;
     }
 
-    public string GetItemRef(DownloadPayload payload)
+    public override string GetItemRef(DownloadPayload payload)
     {
         var gallery = Gallery(payload);
         return $"{gallery.SourceId}:{gallery.ContentId}";
     }
-
-    public async Task CancelAsync(string itemRef, CancellationToken cancellationToken)
-    {
-        // The worker may be saving progress at the same moment; retry on its fresh state.
-        for (var attempt = 0; attempt < 5; attempt++)
-        {
-            var download = await _store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
-            if (download is null || !download.IsActive)
-            {
-                break;
-            }
-
-            var cancelled = download with { State = GalleryDownloadState.Cancelled, UpdatedAt = _timeProvider.GetUtcNow() };
-            if (await _store.TryUpdateAsync(cancelled, download.State, cancellationToken).ConfigureAwait(false))
-            {
-                break;
-            }
-        }
-
-        _queue.Stop(itemRef);
-    }
-
-    public async Task<IReadOnlyList<DownloadItem>> GetItemsAsync(CancellationToken cancellationToken)
-    {
-        var downloads = await _store.ListAsync(cancellationToken).ConfigureAwait(false);
-        return downloads.Select(ToItem).ToList();
-    }
-
-    public async Task<DownloadItem?> GetItemAsync(string itemRef, CancellationToken cancellationToken)
-    {
-        var download = await _store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
-        return download is null ? null : ToItem(download);
-    }
-
-    /// <remarks>The directory belongs to Convy, so it is created when missing.</remarks>
-    public Task<IReadOnlyList<string>> GetDownloadDirectoriesAsync(CancellationToken cancellationToken)
-    {
-        Directory.CreateDirectory(_downloadsPath);
-        return Task.FromResult<IReadOnlyList<string>>([_downloadsPath]);
-    }
-
-    public Task<string?> GetDownloadDirectoryAsync(AddOptions options, CancellationToken cancellationToken) =>
-        Task.FromResult<string?>(_downloadsPath);
-
-    /// <summary>The stored download behind an item, for the REST API (pages, the archive's path).</summary>
-    public Task<GalleryDownload?> FindAsync(string itemRef, CancellationToken cancellationToken) => _store.GetAsync(itemRef, cancellationToken);
 
     private const string UnsafeChars = "/\\:*?\"<>|";
 
@@ -186,9 +135,9 @@ public sealed class GalleryDownloader : IDownloader
     public static string Key(string contentId) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(contentId)))[..16];
 
-    private DownloadItem ToItem(GalleryDownload download)
+    protected override DownloadItem ToItem(GalleryDownload download)
     {
-        var complete = download.State == GalleryDownloadState.Completed;
+        var complete = download.State == BuiltInDownloadState.Completed;
         var properties = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
             ["Name"] = download.Folder,
@@ -206,15 +155,7 @@ public sealed class GalleryDownloader : IDownloader
             ItemRef = download.ItemRef,
             Name = download.Folder,
             SavePath = download.SavePath,
-            State = download.State switch
-            {
-                GalleryDownloadState.Queued => DownloadState.Queued,
-                GalleryDownloadState.Downloading => DownloadState.Downloading,
-                GalleryDownloadState.Retrying => DownloadState.Errored,
-                GalleryDownloadState.Completed => DownloadState.Completed,
-                GalleryDownloadState.Failed => DownloadState.Failed,
-                _ => DownloadState.Paused,
-            },
+            State = download.State.ToDownloadState(),
             Size = complete ? download.Bytes : null,
             Downloaded = download.Bytes,
             Error = download.Error,
@@ -222,6 +163,9 @@ public sealed class GalleryDownloader : IDownloader
             Properties = properties,
         };
     }
+
+    protected override GalleryDownload WithCancelled(GalleryDownload download, DateTimeOffset updatedAt) =>
+        download with { State = BuiltInDownloadState.Cancelled, UpdatedAt = updatedAt };
 
     private static double Progress(GalleryDownload download) =>
         download.PagesTotal is { } total and > 0 ? Math.Clamp((double)download.PagesDone / total, 0, 0.99) : 0;
