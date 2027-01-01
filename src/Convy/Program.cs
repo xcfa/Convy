@@ -112,7 +112,6 @@ public class Program
 
 		builder.Services
 			.AddOptions<SyncOptions>()
-			.Bind(builder.Configuration.GetSection(SyncOptions.SectionName))
 			.ValidateOnStart();
 
 		builder.Services
@@ -136,7 +135,8 @@ public class Program
 		builder.Services.AddSingleton<IClientIpValidator, ClientIpValidator>();
 
 		builder.Services.AddSingleton<IValidateOptions<QBitTorrentConnectionSettings>, ValidateQBitTorrentConnectionSettings>();
-		builder.Services.AddSingleton<IPostConfigureOptions<SyncOptions>, PostConfigureSyncOptions>();
+		builder.Services.AddSingleton<IConfigureOptions<SyncOptions>, ConfigureSyncOptions>();
+		builder.Services.AddSingleton<IOptionsChangeTokenSource<SyncOptions>, SyncOptionsChangeTokenSource>();
 		builder.Services.AddSingleton<IValidateOptions<SyncOptions>, ValidateSyncOptions>();
 
 		var connectionString = builder.Configuration.GetConnectionString("SQLite");

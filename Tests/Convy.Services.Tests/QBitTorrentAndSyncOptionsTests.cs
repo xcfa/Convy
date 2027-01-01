@@ -1,5 +1,4 @@
 using System.ComponentModel.DataAnnotations;
-using System.Globalization;
 using Convy.Services.Settings;
 using Convy.Services.Sync;
 using Microsoft.Extensions.Configuration;
@@ -78,15 +77,9 @@ public class SyncOptionsTests
 
         var services = new ServiceCollection();
         services.AddSingleton<IConfiguration>(config);
-        services.Configure<SyncOptions>(options =>
-        {
-            var raw = config["Sync:Interval"];
-            if (!string.IsNullOrWhiteSpace(raw))
-            {
-                options.Interval = TimeSpan.Parse(raw, CultureInfo.InvariantCulture);
-            }
-        });
-        services.AddSingleton<IPostConfigureOptions<SyncOptions>, PostConfigureSyncOptions>();
+        services.AddOptions<SyncOptions>();
+        services.AddSingleton<IConfigureOptions<SyncOptions>, ConfigureSyncOptions>();
+        services.AddSingleton<IOptionsChangeTokenSource<SyncOptions>, SyncOptionsChangeTokenSource>();
         services.AddSingleton<IValidateOptions<SyncOptions>, ValidateSyncOptions>();
 
         using var provider = services.BuildServiceProvider();
@@ -148,6 +141,19 @@ public class SyncOptionsTests
         var options = ResolveOptions(new Dictionary<string, string?>());
 
         Assert.Equal(TimeSpan.Zero, options.Interval);
+    }
+
+    [Theory]
+    [InlineData("Sync:Interval", "not-a-timespan")]
+    [InlineData("QBitTorrent:SyncInterval", "not-a-timespan")]
+    public void UnparseableIntervalFailsValidation(string key, string badValue)
+    {
+        var ex = Assert.Throws<OptionsValidationException>(() => ResolveOptions(new Dictionary<string, string?>
+        {
+            [key] = badValue,
+        }));
+
+        Assert.Contains(key, ex.Message);
     }
 
     [Theory]
