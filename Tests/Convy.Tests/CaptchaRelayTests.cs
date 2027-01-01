@@ -143,8 +143,16 @@ public sealed class CaptchaRelayTests : IAsyncLifetime
             """{"url":"https://exhentai.org/","profile":"exhentai.org#shizuka","profile":"exhentai.org#convy.e-hentai"}""", Encoding.UTF8, "application/json"));
 
         Assert.Equal(HttpStatusCode.Forbidden, own.StatusCode);
+        Assert.Equal("application/problem+json", own.Content.Headers.ContentType?.MediaType);
+        var ownProblem = JsonNode.Parse(await own.Content.ReadAsStringAsync())!;
+        Assert.Equal(403, (int)ownProblem["status"]!);
+        Assert.Contains("profiles", (string)ownProblem["detail"]!);
+
         Assert.Equal(HttpStatusCode.Forbidden, fetch.StatusCode);
+        Assert.Equal("application/problem+json", fetch.Content.Headers.ContentType?.MediaType);
+
         Assert.Equal(HttpStatusCode.BadRequest, twice.StatusCode);
+        Assert.Equal("application/problem+json", twice.Content.Headers.ContentType?.MediaType);
         Assert.Empty(_calls);
     }
 
@@ -157,7 +165,10 @@ public sealed class CaptchaRelayTests : IAsyncLifetime
         var answer = await client.PostAsJsonAsync("/api/captcha/solve", new { url = "https://gallery.test/" });
 
         Assert.Equal(HttpStatusCode.ServiceUnavailable, answer.StatusCode);
-        Assert.Contains("captcha.url", await answer.Content.ReadAsStringAsync());
+        Assert.Equal("application/problem+json", answer.Content.Headers.ContentType?.MediaType);
+        var body = JsonNode.Parse(await answer.Content.ReadAsStringAsync())!;
+        Assert.Equal(503, (int)body["status"]!);
+        Assert.Contains("captcha.url", (string)body["detail"]!);
         Assert.Empty(_calls);
     }
 

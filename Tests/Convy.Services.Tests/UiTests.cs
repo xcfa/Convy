@@ -241,7 +241,7 @@ public class UiOptionsTests
     [InlineData("GET", "/api/ui/status", false)]
     [InlineData("HEAD", "/auth/login", false)]
     [InlineData("POST", "/api/uix", false)]
-    [InlineData("POST", "/sync", false)]
+    [InlineData("POST", "/api/v1/sync/queue", false)]
     [InlineData("POST", "/mcp", false)]
     public void StateChangingUiRequestsNeedTheUiHeader(string method, string path, bool needed)
     {

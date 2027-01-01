@@ -8,6 +8,7 @@ namespace Convy.Controllers;
 
 [ApiController]
 [Route("api/v1/files")]
+[ApiExplorerSettings(GroupName = "v1")]
 public class FileEntriesController : ControllerBase
 {
     private readonly IFileEntryQueryService _service;

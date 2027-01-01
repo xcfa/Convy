@@ -87,11 +87,26 @@ serilog:
 #     - 192.168.0.0/16
 #     - 172.16.0.0/12
 
+# Reverse proxy (X-Forwarded-For / X-Forwarded-Proto): only headers sent by a
+# configured proxy IP or CIDR network (plus loopback) are trusted before the IP
+# allow-list checks the client address. Untrusted clients cannot spoof it.
+# Environment variable alternative:
+#   ForwardedHeaders__KnownProxies__0=172.18.0.2
+#   ForwardedHeaders__KnownIPNetworks__0=172.18.0.0/16
+#   ForwardedHeaders__ForwardLimit=1
+# forwardedHeaders:
+#   forwardLimit: 1
+#   knownProxies:
+#     - 172.18.0.2
+#   knownIPNetworks:
+#     - 172.18.0.0/16
+
 # ── Web UI ─────────────────────────────────────────────────────────────────
 # Logs, status, jobs and a read-only view of the database at /. Users sign in with
 # OpenID Connect (Authelia or any other provider); the UI stays off until the client
-# below is configured. Only / and /api/ui are protected this way: /mcp keeps its API
-# key, /sync, /health and /api/v1 stay behind the IP allow-list alone. Read at
+# below is configured. Only / and /api/ui are protected this way: /mcp, /api/v1/sources,
+# /api/v1/jobs and /api/captcha keep the API key, while /health and the rest of /api/v1
+# stay behind the IP allow-list alone. Read at
 # startup; changes need a restart. Pass the client secret as a Docker secret named
 # Ui__Oidc__ClientSecret, not here. See README "Web UI" for the Authelia client.
 # ui:

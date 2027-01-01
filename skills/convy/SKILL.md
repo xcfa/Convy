@@ -128,7 +128,7 @@ jobs) via copy-on-write reflinks (`FICLONE` on Btrfs/XFS) with automatic fallbac
 seeding files are never modified in place when the agent edits staged files.
 
 Processing agents drive the closed-loop lifecycle via MCP tools (or the matching REST API under
-`/api/jobs`):
+`/api/v1/jobs`):
 
 1. `get_pending_jobs(limit?)` — list `handed_off` jobs with their `instruction`, staged `path`,
    and `destination`.

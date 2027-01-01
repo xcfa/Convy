@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Convy.Captcha;
+using Convy.Middleware;
 using Convy.Services.Ui;
 using Convy.Services.Webhooks;
 using Microsoft.AspNetCore.Authentication;
@@ -25,7 +26,7 @@ namespace Convy.Ui;
 /// <summary>
 /// Wires the web UI: the page and its assets at <c>/</c>, the API at <c>/api/ui</c>, and sign-in
 /// with OpenID Connect (Authelia or any other provider). Only the UI is protected this way;
-/// <c>/mcp</c>, <c>/sync</c>, <c>/health</c> and <c>/api/v1</c> keep their own access rules.
+/// <c>/mcp</c>, <c>/health</c> and <c>/api/v1</c> keep their own access rules.
 /// </summary>
 public static class UiSetup
 {
@@ -139,16 +140,19 @@ public static class UiSetup
         }
 
         // State-changing UI requests must come from the UI's own scripts.
-        app.Use((context, next) =>
+        app.Use(async (context, next) =>
         {
             if (UiRequestRules.NeedsUiHeader(context.Request.Method, context.Request.Path.Value ?? "/")
                 && !context.Request.Headers.ContainsKey(RequestHeader))
             {
-                context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                return Task.CompletedTask;
+                await ProblemDetailsWriter.WriteAsync(
+                    context,
+                    StatusCodes.Status400BadRequest,
+                    $"Missing required {RequestHeader} header.").ConfigureAwait(false);
+                return;
             }
 
-            return next(context);
+            await next(context).ConfigureAwait(false);
         });
 
         app.UseAuthentication();
@@ -218,18 +222,19 @@ public static class UiSetup
                     return Task.CompletedTask;
                 };
                 cookie.AccessDeniedPath = "/auth/denied";
-                cookie.Events.OnRedirectToAccessDenied = context =>
+                cookie.Events.OnRedirectToAccessDenied = async context =>
                 {
                     if (IsApi(context.Request))
                     {
-                        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                        await ProblemDetailsWriter.WriteAsync(
+                            context.HttpContext,
+                            StatusCodes.Status403Forbidden,
+                            "Access denied.").ConfigureAwait(false);
                     }
                     else
                     {
                         context.Response.Redirect(context.RedirectUri);
                     }
-
-                    return Task.CompletedTask;
                 };
             })
             .AddOpenIdConnect(OidcScheme, options =>
@@ -286,16 +291,17 @@ public static class UiSetup
                     return Task.CompletedTask;
                 };
 
-                options.Events.OnRedirectToIdentityProvider = context =>
+                options.Events.OnRedirectToIdentityProvider = async context =>
                 {
                     // Scripts get a status code, not a redirect to the provider's login page.
                     if (IsApi(context.Request))
                     {
-                        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                        await ProblemDetailsWriter.WriteAsync(
+                            context.HttpContext,
+                            StatusCodes.Status401Unauthorized,
+                            "Authentication is required.").ConfigureAwait(false);
                         context.HandleResponse();
                     }
-
-                    return Task.CompletedTask;
                 };
                 options.Events.OnRemoteFailure = context =>
                 {
