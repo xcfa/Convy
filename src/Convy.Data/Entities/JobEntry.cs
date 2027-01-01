@@ -63,6 +63,9 @@ namespace Convy.Data.Entities
         [MaxLength(1024)]
         public string? OriginQuery { get; set; }
 
+        /// <summary>JSON object of source metadata (<c>Dictionary&lt;string, string&gt;</c>); <c>null</c> when none.</summary>
+        public string? MetadataJson { get; set; }
+
         /// <summary>Job status (<c>queued</c>, <c>downloading</c>, …). Concurrency token: writers never overwrite each other.</summary>
         [MaxLength(16)]
         [ConcurrencyCheck]

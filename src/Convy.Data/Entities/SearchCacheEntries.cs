@@ -78,6 +78,9 @@ namespace Convy.Data.Entities
         /// <summary>Source-specific opaque reference; never shown to the agent.</summary>
         public required string ContentId { get; set; }
 
+        /// <summary>JSON object of source metadata properties (<c>Dictionary&lt;string, string&gt;</c>); <c>null</c> when none.</summary>
+        public string? PropertiesJson { get; set; }
+
         public long CreatedAt { get; set; }
 
         public long ExpiresAt { get; set; }

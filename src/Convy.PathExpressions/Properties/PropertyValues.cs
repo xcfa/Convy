@@ -24,6 +24,8 @@ public static class PropertyValues
             byte b => b,
             uint u => u,
             ulong ul => ul,
+            string str when double.TryParse(str, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+                && double.IsFinite(parsed) => parsed,
             _ => null,
         };
 
@@ -37,10 +39,28 @@ public static class PropertyValues
         };
 
     public static bool? Boolean(IReadOnlyDictionary<string, object?> properties, string name) =>
-        Get(properties, name) as bool?;
+        Get(properties, name) switch
+        {
+            bool b => b,
+            string str when bool.TryParse(str, out var parsed) => parsed,
+            _ => null,
+        };
 
     public static IEnumerable<string>? Collection(IReadOnlyDictionary<string, object?> properties, string name) =>
-        Get(properties, name) as IEnumerable<string>;
+        Get(properties, name) switch
+        {
+            IEnumerable<string> items => items,
+            string str => ParseCollection(str),
+            _ => null,
+        };
+
+    public static object? Raw(IReadOnlyDictionary<string, object?> properties, string name) =>
+        Get(properties, name);
+
+    private static IReadOnlyList<string> ParseCollection(string value) =>
+        string.IsNullOrWhiteSpace(value)
+            ? []
+            : value.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
 
     private static object? Get(IReadOnlyDictionary<string, object?> properties, string name) =>
         properties.TryGetValue(name, out var value) ? value : null;

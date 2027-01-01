@@ -56,11 +56,32 @@ public sealed class MediaCatalogService
             filter = JobStatusNames.TryParse(status, out var parsed)
                 ? parsed
                 : throw new ConvyRequestException(
-                    $"Unknown status '{status}'. Use one of: {string.Join(", ", Enum.GetValues<JobStatus>().Select(s => s.ToName()))}.");
+                    ConvyErrorCode.InvalidArgument,
+                    $"Unknown status '{status}'. Use one of: {string.Join(", ", Enum.GetValues<JobStatus>().Select(s => s.ToName()))}.",
+                    new Dictionary<string, object?> { ["status"] = status });
         }
 
         var views = await _jobs.ListAsync(filter, limit, cancellationToken).ConfigureAwait(false);
         return new JobsResponse(views.Select(ToDto).ToList());
+    }
+
+    public async Task<JobDto> GetJobAsync(string jobId, CancellationToken cancellationToken)
+    {
+        if (!JobIds.TryParse(jobId, out _))
+        {
+            throw new ConvyRequestException(
+                ConvyErrorCode.InvalidArgument,
+                $"'{jobId}' is not a job id (expected e.g. j_42).",
+                new Dictionary<string, object?> { ["job_id"] = jobId });
+        }
+
+        var view = await _jobs.GetAsync(jobId, cancellationToken).ConfigureAwait(false)
+                   ?? throw new ConvyRequestException(
+                       ConvyErrorCode.NotFound,
+                       $"Job {jobId} does not exist.",
+                       new Dictionary<string, object?> { ["job_id"] = jobId });
+
+        return ToDto(view);
     }
 
     public async Task<CancelJobResponse> CancelJobAsync(string jobId, CancellationToken cancellationToken)

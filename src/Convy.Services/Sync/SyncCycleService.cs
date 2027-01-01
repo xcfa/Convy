@@ -331,7 +331,7 @@ public sealed class SyncCycleService
             return ProcessOutcome.Retry;
         }
 
-        var rule = rules.ResolveRule(RuleInputs.For(item, job.ClientCategory));
+        var rule = rules.ResolveRule(RuleInputs.For(item, job.ClientCategory, job.Metadata, job.SourceId));
         var target = PlacementPlanner.ResolveTarget(rule, job.Subpath, item.SavePath);
         var now = _timeProvider.GetUtcNow();
         var instruction = JobInstructions.Combine(rule?.Instruction, job.Instruction);
