@@ -12,6 +12,7 @@ public class FileLinkingServiceTests
         public HashSet<string> Existing { get; } = new();
         public List<(string Source, string Destination)> Created { get; } = new();
         public HashSet<string> FailOnSource { get; } = new();
+        public Func<string, string, bool>? SameFileCheck { get; set; }
 
         public bool Exists(string path) => Existing.Contains(path);
 
@@ -23,6 +24,9 @@ public class FileLinkingServiceTests
             Created.Add((source, destination));
             Existing.Add(destination);
         }
+
+        public bool IsSameFile(string source, string destination) =>
+            SameFileCheck?.Invoke(source, destination) ?? (Existing.Contains(source) && Existing.Contains(destination));
     }
 
     private static FileLinkingService Create(FakeLinker linker) =>
@@ -89,5 +93,48 @@ public class FileLinkingServiceTests
         Assert.False(outcome.AllLinked);
         Assert.Equal(0, outcome.MissingSources);
         Assert.Empty(outcome.NewlyLinked);
+    }
+
+    [Fact]
+    public void DestinationCollisionWithDifferentFileIsNotRecordedAndFails()
+    {
+        var linker = new FakeLinker
+        {
+            SameFileCheck = (_, _) => false,
+        };
+        linker.Existing.Add(Src("a.mp4"));
+        linker.Existing.Add(Path.Combine("/data/media", "a.mp4"));
+
+        var outcome = Create(linker).LinkFiles(
+            "/data/downloads", "/data/media", ["a.mp4"]);
+
+        Assert.False(outcome.AllLinked);
+        Assert.Equal(0, outcome.MissingSources);
+        Assert.Empty(outcome.NewlyLinked);
+        Assert.Empty(linker.Created);
+        Assert.Single(outcome.Errors);
+    }
+
+    [Fact]
+    public void FileLinkerIsSameFileDistinguishesDistinctSameSizeFiles()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "convy-linker-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var fileA = Path.Combine(tempDir, "a.bin");
+            var fileB = Path.Combine(tempDir, "b.bin");
+            File.WriteAllText(fileA, "same-len-1");
+            File.WriteAllText(fileB, "same-len-2");
+
+            var linker = new FileLinker();
+            Assert.True(linker.IsSameFile(fileA, fileA));
+            Assert.False(linker.IsSameFile(fileA, fileB));
+            Assert.False(linker.IsSameFile(fileA, Path.Combine(tempDir, "missing.bin")));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
     }
 }

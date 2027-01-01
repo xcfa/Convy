@@ -47,7 +47,8 @@ public sealed record SearchResultDto(
     [property: JsonPropertyName("size_bytes")] long? SizeBytes,
     [property: JsonPropertyName("file_count")] int? FileCount,
     [property: JsonPropertyName("availability")] AvailabilityDto? Availability,
-    [property: JsonPropertyName("matched_queries")] IReadOnlyList<string> MatchedQueries);
+    [property: JsonPropertyName("matched_queries")] IReadOnlyList<string> MatchedQueries,
+    [property: JsonPropertyName("properties"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, string>? Properties = null);
 
 public sealed record AvailabilityDto(
     [property: JsonPropertyName("seeders")] int? Seeders,
@@ -61,7 +62,9 @@ public sealed record SourceSearchStatusDto(
     [property: JsonPropertyName("id")] string Id,
     [property: JsonPropertyName("status")] string Status,
     [property: JsonPropertyName("results")] int Results,
-    [property: JsonPropertyName("message")] string? Message);
+    [property: JsonPropertyName("message")] string? Message,
+    [property: JsonPropertyName("challenge_url"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ChallengeUrl = null,
+    [property: JsonPropertyName("challenge_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ChallengeId = null);
 
 /// <summary><c>list_files</c> response.</summary>
 public sealed record ListFilesResponse(

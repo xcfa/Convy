@@ -235,7 +235,7 @@ public sealed class CaptchaRelay : IDisposable
             await Task.WhenAny(down, up).ConfigureAwait(false);
             // One side closed and its close went on: the other's answer to it ends the second copy. A cancelled receive
             // would abort the socket instead of closing it.
-            await Task.WhenAny(Task.WhenAll(down, up), Task.Delay(TimeSpan.FromSeconds(5), http.RequestAborted)).ConfigureAwait(false);
+            await Task.WhenAny(Task.WhenAll(down, up), Task.Delay(TimeSpan.FromSeconds(5), stop.Token)).ConfigureAwait(false);
             await stop.CancelAsync().ConfigureAwait(false);
             await Task.WhenAll(Quietly(down), Quietly(up)).ConfigureAwait(false);
             await CloseAsync(inner, down.IsFaulted ? WebSocketCloseStatus.EndpointUnavailable : WebSocketCloseStatus.NormalClosure).ConfigureAwait(false);
