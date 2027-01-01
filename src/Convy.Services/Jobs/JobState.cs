@@ -33,15 +33,38 @@ public sealed record JobState
     /// <summary>The origin shared by every release, or <c>null</c> when they differ or none is known (see the releases).</summary>
     public JobOrigin? Origin => Releases.Select(r => r.Origin).Distinct().Count() == 1 ? Releases[0].Origin : null;
 
-    /// <summary>The release's directory; for several releases the deepest directory containing all of them.</summary>
-    public string? TargetPath => HasManyReleases ? CommonDirectory(Releases.Select(r => r.TargetPath)) : Releases[0].TargetPath;
+    /// <summary>
+    /// The release's directory; for several releases the deepest directory containing all of them
+    /// (scoped to post-processing releases when the combined status is in post-processing).
+    /// </summary>
+    public string? TargetPath
+    {
+        get
+        {
+            var scoped = PathScopeReleases();
+            return scoped.Count == 1
+                ? scoped[0].TargetPath
+                : CommonDirectory(scoped.Select(r => r.TargetPath));
+        }
+    }
 
     /// <summary>
-    /// The instructions for processing the files (the rule's, then the request's) when every
-    /// release has the same; <c>null</c> when there are none or they differ (see the releases).
+    /// Distinct non-empty instructions across the releases (in release order), joined with a
+    /// blank line; <c>null</c> when no release has an instruction.
     /// </summary>
-    public string? Instruction =>
-        Releases.Select(r => r.EffectiveInstruction).Distinct(StringComparer.Ordinal).Count() == 1 ? Releases[0].EffectiveInstruction : null;
+    public string? Instruction
+    {
+        get
+        {
+            var parts = Releases
+                .Select(r => r.EffectiveInstruction)
+                .Where(i => !string.IsNullOrWhiteSpace(i))
+                .Select(i => i!.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            return parts.Count == 0 ? null : string.Join("\n\n", parts);
+        }
+    }
 
     /// <summary>
     /// Where the handed-off files belong once processed; for several releases the deepest
@@ -60,22 +83,41 @@ public sealed record JobState
 
     public DateTimeOffset? CompletedAt => Status.IsTerminal() ? Releases.Max(r => r.CompletedAt) : null;
 
-    /// <summary>Placed files relative to <see cref="TargetPath"/>, from every completed release.</summary>
+    /// <summary>Placed files relative to <see cref="TargetPath"/>, from every completed or staged release.</summary>
     public IReadOnlyList<string> PlacedFiles
     {
         get
         {
-            if (!HasManyReleases)
+            var scoped = PathScopeReleases();
+            if (scoped.Count == 1)
             {
-                return Releases[0].PlacedFiles ?? [];
+                return scoped[0].PlacedFiles ?? [];
             }
 
             var root = TargetPath;
-            return Releases
+            return scoped
                 .Where(r => r.PlacedFiles is not null)
                 .SelectMany(r => r.PlacedFiles!.Select(file => RelativeTo(root, r.TargetPath, file)))
                 .ToList();
         }
+    }
+
+    private IReadOnlyList<JobRecord> PathScopeReleases()
+    {
+        if (!HasManyReleases || Status is not (JobStatus.HandedOff or JobStatus.Processing or JobStatus.ProcessingFailed))
+        {
+            return Releases;
+        }
+
+        var scoped = Releases
+            .Where(r => r.Status is JobStatus.HandedOff or JobStatus.Processing or JobStatus.ProcessingFailed)
+            .ToList();
+        if (scoped.Count == 0)
+        {
+            scoped = Releases.Where(r => r.EffectiveInstruction is not null).ToList();
+        }
+
+        return scoped.Count > 0 ? scoped : Releases;
     }
 
     /// <summary>The job made of <paramref name="releases"/> (all of one group).</summary>
@@ -100,9 +142,10 @@ public sealed record JobState
     }
 
     /// <summary>
-    /// The status of a job from its releases' statuses. While any release is active the job is
-    /// active: downloading if one downloads, else stalled, queued, placing in that order. Once
-    /// all are finished: failed if one failed, else cancelled if one was cancelled, else completed.
+    /// The status of a job from its releases' statuses. Download/placement states take precedence
+    /// (<c>Downloading</c> &gt; <c>Stalled</c> &gt; <c>Queued</c> &gt; <c>Placing</c>), then
+    /// post-processing states (<c>Processing</c> &gt; <c>HandedOff</c>). Once all are terminal:
+    /// <c>Failed</c> &gt; <c>ProcessingFailed</c> &gt; <c>Cancelled</c> &gt; <c>Completed</c>.
     /// </summary>
     public static JobStatus Combine(IEnumerable<JobStatus> statuses)
     {
@@ -114,18 +157,25 @@ public sealed record JobState
 
         if (all.Any(s => !s.IsTerminal()))
         {
-            foreach (var active in new[] { JobStatus.Downloading, JobStatus.Stalled, JobStatus.Queued })
+            foreach (var active in new[]
+                     {
+                         JobStatus.Downloading,
+                         JobStatus.Stalled,
+                         JobStatus.Queued,
+                         JobStatus.Placing,
+                         JobStatus.Processing,
+                         JobStatus.HandedOff,
+                     })
             {
                 if (all.Contains(active))
                 {
                     return active;
                 }
             }
-
-            return JobStatus.Placing;
         }
 
         return all.Contains(JobStatus.Failed) ? JobStatus.Failed
+            : all.Contains(JobStatus.ProcessingFailed) ? JobStatus.ProcessingFailed
             : all.Contains(JobStatus.Cancelled) ? JobStatus.Cancelled
             : JobStatus.Completed;
     }

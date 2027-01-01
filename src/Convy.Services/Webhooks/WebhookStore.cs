@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Convy.Data.Context;
@@ -6,6 +8,9 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace Convy.Services.Webhooks;
+
+/// <summary>An active webhook paired with its stable delivery identifier.</summary>
+public sealed record WebhookTarget(string WebhookId, WebhookConfig Config);
 
 /// <summary>A webhook created in the web UI.</summary>
 public sealed record StoredWebhook(int Id, WebhookConfig Config, bool Enabled, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
@@ -136,6 +141,87 @@ public sealed class WebhookCatalog
 
     /// <summary>Every webhook that is called.</summary>
     public IReadOnlyList<WebhookConfig> Active => [.. FileWebhooks, .. _stored.Where(w => w.Enabled).Select(w => w.Config)];
+
+    /// <summary>Every active webhook paired with its stable outbox <c>webhook_id</c>.</summary>
+    public IReadOnlyList<WebhookTarget> ActiveTargets
+    {
+        get
+        {
+            var file = FileWebhooks;
+            var stored = _stored;
+            var targets = new List<WebhookTarget>(file.Count + stored.Count);
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var usedIds = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var config in file)
+            {
+                var baseKey = FileBaseKey(config);
+                var occurrence = counts.GetValueOrDefault(baseKey) + 1;
+                counts[baseKey] = occurrence;
+
+                var id = FormatFileWebhookId(baseKey, occurrence);
+                while (!usedIds.Add(id))
+                {
+                    occurrence++;
+                    counts[baseKey] = occurrence;
+                    id = FormatFileWebhookId(baseKey, occurrence);
+                }
+
+                targets.Add(new WebhookTarget(id, config));
+            }
+
+            foreach (var item in stored)
+            {
+                if (item.Enabled)
+                {
+                    targets.Add(new WebhookTarget(UiWebhookId(item.Id), item.Config));
+                }
+            }
+
+            return targets;
+        }
+    }
+
+    /// <summary>Resolves an active webhook by its outbox <paramref name="webhookId"/>, or <c>null</c> if removed or disabled.</summary>
+    public WebhookTarget? FindActive(string webhookId)
+    {
+        foreach (var target in ActiveTargets)
+        {
+            if (string.Equals(target.WebhookId, webhookId, StringComparison.Ordinal))
+            {
+                return target;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Maximum persisted length of <see cref="WebhookTarget.WebhookId"/>.</summary>
+    public const int MaxWebhookIdLength = 128;
+
+    /// <summary>Stable outbox id for a UI-stored webhook.</summary>
+    public static string UiWebhookId(int id) => $"ui:{id}";
+
+    private static string FileBaseKey(WebhookConfig config)
+    {
+        var name = config.Name?.Trim();
+        return !string.IsNullOrEmpty(name)
+            ? $"file:name:{name}"
+            : $"file:url:{config.Url?.Trim() ?? string.Empty}";
+    }
+
+    private static string FormatFileWebhookId(string baseKey, int occurrence)
+    {
+        var candidate = occurrence <= 1 ? baseKey : $"{baseKey}#{occurrence}";
+        if (candidate.Length <= MaxWebhookIdLength)
+        {
+            return candidate;
+        }
+
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(baseKey)));
+        var hashed = $"file:sha256:{hash}";
+        return occurrence <= 1 ? hashed : $"{hashed}#{occurrence}";
+    }
 
     /// <summary>Reads the stored webhooks again. A failure keeps the previous ones and is logged.</summary>
     public async Task ReloadAsync(CancellationToken cancellationToken)

@@ -159,10 +159,10 @@ public sealed class ConvyMcpTools
         OpenWorld = false,
         UseStructuredContent = true,
         OutputSchemaType = typeof(JobsResponse))]
-    [Description("Lists jobs, newest first, with status (queued, downloading, stalled, placing, completed, failed, cancelled), " +
-                 "progress, speed and path. Active jobs are read from their download client directly. 'completed' means the " +
-                 "files are in place, or, for a job with an instruction, handed off for processing at path, with destination " +
-                 "as where they belong afterwards.")]
+    [Description("Lists jobs, newest first, with status (queued, downloading, stalled, placing, handed_off, processing, completed, failed, processing_failed, cancelled), " +
+                 "progress, speed and path. Active downloads are read from their download client directly. 'handed_off' means " +
+                 "a job with an instruction is staged at path waiting for a processing agent (destination is where the output belongs); " +
+                 "'completed' means the files are in place.")]
     public Task<CallToolResult> GetJobs(
         [Description("Only jobs with this status.")] string? status = null,
         [Description("Maximum number of jobs (default 20, at most 100).")] int? limit = null,
@@ -185,6 +185,75 @@ public sealed class ConvyMcpTools
         _run.Run("get_job", () => _catalog.GetJobAsync(job_id, cancellationToken));
 
     [McpServerTool(
+        Name = "get_pending_jobs",
+        Title = "List Pending Post-Processing Jobs",
+        ReadOnly = true,
+        Idempotent = true,
+        Destructive = false,
+        OpenWorld = false,
+        UseStructuredContent = true,
+        OutputSchemaType = typeof(JobsResponse))]
+    [Description("Lists jobs with status 'handed_off' waiting for post-processing by an external agent, newest first, " +
+                 "with their instruction, staged path, and destination.")]
+    public Task<CallToolResult> GetPendingJobs(
+        [Description("Maximum number of jobs (default 20, at most 100).")] int? limit = null,
+        CancellationToken cancellationToken = default) =>
+        _run.Run("get_pending_jobs", () => _catalog.GetPendingJobsAsync(limit, cancellationToken));
+
+    [McpServerTool(
+        Name = "claim_job",
+        Title = "Claim Job for Post-Processing",
+        ReadOnly = false,
+        Idempotent = false,
+        Destructive = false,
+        OpenWorld = false,
+        UseStructuredContent = true,
+        OutputSchemaType = typeof(JobDto))]
+    [Description("Claims a handed_off (or processing_failed, or processing with force=true) job for post-processing, " +
+                 "transitioning it to 'processing' with optimistic concurrency.")]
+    public Task<CallToolResult> ClaimJob(
+        [Description("Job id, e.g. j_42.")] string job_id,
+        [Description("Allow re-claiming a job that is already in 'processing' status (e.g. after an agent crash).")] bool? force = null,
+        CancellationToken cancellationToken = default) =>
+        _run.Run("claim_job", () => _catalog.ClaimJobAsync(job_id, force ?? false, cancellationToken));
+
+    [McpServerTool(
+        Name = "complete_job",
+        Title = "Complete Post-Processing Job",
+        ReadOnly = false,
+        Idempotent = false,
+        Destructive = false,
+        OpenWorld = false,
+        UseStructuredContent = true,
+        OutputSchemaType = typeof(ProcessingActionResponse))]
+    [Description("Marks a processing or handed_off job as 'completed' and optionally cleans up its staging folder under processing_path. " +
+                 "When cleanup is omitted, defaults to true if destination or path is set, and false otherwise.")]
+    public Task<CallToolResult> CompleteJob(
+        [Description("Job id, e.g. j_42.")] string job_id,
+        [Description("Whether to delete the staging folder under processing_path (defaults to true when destination or path is present, false otherwise).")] bool? cleanup = null,
+        [Description("Optional final output path to record as the job's path (defaults to destination if set).")] string? path = null,
+        CancellationToken cancellationToken = default) =>
+        _run.Run("complete_job", () => _catalog.CompleteJobAsync(job_id, cleanup, path, cancellationToken));
+
+    [McpServerTool(
+        Name = "fail_job",
+        Title = "Fail Post-Processing Job",
+        ReadOnly = false,
+        Idempotent = false,
+        Destructive = false,
+        OpenWorld = false,
+        UseStructuredContent = true,
+        OutputSchemaType = typeof(ProcessingActionResponse))]
+    [Description("Marks a processing or handed_off job as 'processing_failed' with an error message. " +
+                 "Failed post-processing jobs can be re-claimed later with claim_job unless cleanup=true removed the staged files.")]
+    public Task<CallToolResult> FailJob(
+        [Description("Job id, e.g. j_42.")] string job_id,
+        [Description("Reason post-processing failed.")] string error,
+        [Description("Whether to delete the staging folder under processing_path (default false).")] bool? cleanup = null,
+        CancellationToken cancellationToken = default) =>
+        _run.Run("fail_job", () => _catalog.FailJobAsync(job_id, error, cleanup ?? false, cancellationToken));
+
+    [McpServerTool(
         Name = "cancel_job",
         Title = "Cancel Job",
         ReadOnly = false,
@@ -193,7 +262,8 @@ public sealed class ConvyMcpTools
         OpenWorld = false,
         UseStructuredContent = true,
         OutputSchemaType = typeof(CancelJobResponse))]
-    [Description("Cancels a job: stops its download. Downloaded data and created links are kept.")]
+    [Description("Cancels a job: stops unfinished downloads (keeping downloaded data and links), or cancels post-processing " +
+                 "(cleaning up the staging folder without touching seeding files).")]
     public Task<CallToolResult> CancelJob(
         [Description("Job id, e.g. j_42.")] string job_id,
         CancellationToken cancellationToken = default) =>

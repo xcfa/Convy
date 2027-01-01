@@ -5,7 +5,7 @@ import { ago, dateTimeText, duration } from "../format";
 import { href } from "../route";
 import { usePolling } from "../usePolling";
 
-const jobOrder = ["queued", "downloading", "stalled", "placing", "completed", "failed", "cancelled"];
+const jobOrder = ["queued", "downloading", "stalled", "placing", "handed_off", "processing", "completed", "failed", "processing_failed", "cancelled"];
 
 export function Overview() {
   const { data, error, reload } = usePolling(api.status, 5000);

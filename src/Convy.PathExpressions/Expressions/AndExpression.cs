@@ -15,6 +15,19 @@ public sealed class AndExpression : IExpression
     public bool Evaluate(IReadOnlyDictionary<string, object?> properties) =>
         _left.Evaluate(properties) && _right.Evaluate(properties);
 
+    public bool? EvaluatePartial(IReadOnlyDictionary<string, object?> knownProperties)
+    {
+        var left = _left.EvaluatePartial(knownProperties);
+        if (left == false)
+            return false;
+
+        var right = _right.EvaluatePartial(knownProperties);
+        if (right == false)
+            return false;
+
+        return left == true && right == true ? true : null;
+    }
+
     public void CollectProperties(ISet<string> names)
     {
         _left.CollectProperties(names);

@@ -5,8 +5,8 @@ import { bytes, dateTimeText, percent, speed } from "../format";
 import { href, navigate } from "../route";
 import { usePolling } from "../usePolling";
 
-const statuses = ["", "queued", "downloading", "stalled", "placing", "completed", "failed", "cancelled"];
-const cancellable = new Set(["queued", "downloading", "stalled"]);
+const statuses = ["", "queued", "downloading", "stalled", "placing", "handed_off", "processing", "completed", "failed", "processing_failed", "cancelled"];
+const cancellable = new Set(["queued", "downloading", "stalled", "handed_off", "processing"]);
 
 export function Jobs({ status }: { status: string }) {
   const { data, error, loading, reload } = usePolling(() => api.jobs(status), 5000, [status]);
@@ -25,7 +25,11 @@ export function Jobs({ status }: { status: string }) {
 
   async function cancel(job: Job) {
     const what = job.releases ? `all ${job.releases.length} releases of “${job.title}”` : `“${job.title}”`;
-    if (!window.confirm(`Stop downloading ${what}? Downloaded data and created links are kept.`)) return;
+    const isPostProcessing = job.status === "handed_off" || job.status === "processing";
+    const prompt = isPostProcessing
+      ? `Cancel post-processing for ${what}? The staging folder will be cleaned up; seeding files are left untouched.`
+      : `Stop downloading ${what}? Downloaded data and created links are kept.`;
+    if (!window.confirm(prompt)) return;
     setBusy(job.job_id);
     setActionError(undefined);
     try {
