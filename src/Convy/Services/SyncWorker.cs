@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using Convy.Services.Settings;
 using Convy.Services.Sync;
+using Convy.Services.Ui;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -21,6 +22,7 @@ public sealed class SyncWorker : BackgroundService, ISyncTrigger
     private readonly IOptionsMonitor<UserSettings> _userSettings;
     private readonly IOptionsMonitor<SyncOptions> _syncOptions;
     private readonly ILogger<SyncWorker> _logger;
+    private readonly IUiStatusNotifier? _statusNotifier;
 
     // Wake-up signals for the loop. Capacity 1 with DropWrite coalesces bursts; whether a
     // wake-up must force a cycle is carried separately by _manualTriggerPending.
@@ -39,12 +41,14 @@ public sealed class SyncWorker : BackgroundService, ISyncTrigger
         SyncCycleService cycle,
         IOptionsMonitor<UserSettings> userSettings,
         IOptionsMonitor<SyncOptions> syncOptions,
-        ILogger<SyncWorker> logger)
+        ILogger<SyncWorker> logger,
+        IUiStatusNotifier? statusNotifier = null)
     {
         _cycle = cycle;
         _userSettings = userSettings;
         _syncOptions = syncOptions;
         _logger = logger;
+        _statusNotifier = statusNotifier;
     }
 
     public bool IsSyncing => _isSyncing;
@@ -58,8 +62,16 @@ public sealed class SyncWorker : BackgroundService, ISyncTrigger
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         // Settings changes only wake the loop so the new interval takes effect.
-        _settingsChangeRegistration = _userSettings.OnChange(_ => _wakeUps.Writer.TryWrite(true));
-        _syncOptionsChangeRegistration = _syncOptions.OnChange(_ => _wakeUps.Writer.TryWrite(true));
+        _settingsChangeRegistration = _userSettings.OnChange(_ =>
+        {
+            _wakeUps.Writer.TryWrite(true);
+            _statusNotifier?.Notify();
+        });
+        _syncOptionsChangeRegistration = _syncOptions.OnChange(_ =>
+        {
+            _wakeUps.Writer.TryWrite(true);
+            _statusNotifier?.Notify();
+        });
 
         var shouldSync = GetAutoSyncEnabled();
 
@@ -70,6 +82,7 @@ public sealed class SyncWorker : BackgroundService, ISyncTrigger
             if (shouldSync)
             {
                 _isSyncing = true;
+                _statusNotifier?.Notify();
                 try
                 {
                     await _cycle.RunAsync(stoppingToken).ConfigureAwait(false);
@@ -85,6 +98,7 @@ public sealed class SyncWorker : BackgroundService, ISyncTrigger
                 finally
                 {
                     _isSyncing = false;
+                    _statusNotifier?.Notify();
                 }
             }
 

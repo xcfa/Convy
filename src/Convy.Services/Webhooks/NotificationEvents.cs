@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Convy.Services.Jobs;
+using Convy.Services.Ui;
 using Microsoft.Extensions.Logging;
 
 namespace Convy.Services.Webhooks;
@@ -12,11 +13,16 @@ public sealed class WebhookJobEvents : IJobEvents
 
     private readonly IWebhookEventQueue _queue;
     private readonly ILogger<WebhookJobEvents> _logger;
+    private readonly IUiStatusNotifier? _statusNotifier;
 
-    public WebhookJobEvents(IWebhookEventQueue queue, ILogger<WebhookJobEvents> logger)
+    public WebhookJobEvents(
+        IWebhookEventQueue queue,
+        ILogger<WebhookJobEvents> logger,
+        IUiStatusNotifier? statusNotifier = null)
     {
         _queue = queue;
         _logger = logger;
+        _statusNotifier = statusNotifier;
     }
 
     public async Task PublishAsync(JobStatusChange change, CancellationToken cancellationToken)
@@ -24,6 +30,7 @@ public sealed class WebhookJobEvents : IJobEvents
         _logger.LogInformation(
             "Job {JobId} ({Title}): {Previous} -> {Status}",
             change.Job.JobId, change.Job.Title, change.PreviousStatus?.ToName() ?? "new", change.Job.Status.ToName());
+        _statusNotifier?.Notify();
 
         try
         {

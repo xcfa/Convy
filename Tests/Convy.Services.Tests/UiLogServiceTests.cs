@@ -73,4 +73,108 @@ public sealed class UiLogServiceTests : IDisposable
         Assert.Equal("j_7", entry.JobId);
         Assert.Equal(2, entry.Properties!["Attempt"]);
     }
+
+    [Fact]
+    public async Task StreamsInitialSnapshotReadyAndLiveFilteredEntriesWithEnrichment()
+    {
+        var book = await AddJob(DownloadProviders.Opds, "flibusta/b598916");
+        var movie = await AddJob(DownloadProviders.QBittorrent, "abc");
+
+        Log("Debug skipped.", LogSeverity.Debug, (LogScopes.ItemRef, "flibusta/b598916"));
+        Log("Snapshot matched.", LogSeverity.Information, (LogScopes.ItemRef, "flibusta/b598916"));
+        Log("Other job.", LogSeverity.Information, (LogScopes.JobId, movie.JobId));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var enumerator = _service
+            .StreamAsync(after: 0, LogSeverity.Information, contains: "matched", job: book.JobId[2..], limit: 100, cts.Token)
+            .GetAsyncEnumerator(cts.Token);
+
+        Assert.True(await enumerator.MoveNextAsync());
+        Assert.NotNull(enumerator.Current.Entry);
+        Assert.Equal("Snapshot matched.", enumerator.Current.Entry.Message);
+        Assert.Equal(book.JobId, enumerator.Current.Entry.JobId);
+
+        Assert.True(await enumerator.MoveNextAsync());
+        Assert.Equal(3L, enumerator.Current.ReadyLastSequence);
+        Assert.Equal(1, _buffer.SubscriberCount);
+
+        var nextTask = enumerator.MoveNextAsync().AsTask();
+
+        // These should be filtered out by level, text, or job.
+        Log("Debug matched.", LogSeverity.Debug, (LogScopes.ItemRef, "flibusta/b598916"));
+        Log("Wrong text.", LogSeverity.Warning, (LogScopes.ItemRef, "flibusta/b598916"));
+        Log("Wrong job matched.", LogSeverity.Warning, (LogScopes.JobId, movie.JobId));
+        // This should pass enrichment + all filters.
+        Log("Live matched.", LogSeverity.Warning, (LogScopes.ItemRef, "flibusta/b598916"));
+
+        Assert.True(await nextTask);
+        Assert.NotNull(enumerator.Current.Entry);
+        Assert.Equal("Live matched.", enumerator.Current.Entry.Message);
+        Assert.Equal(book.JobId, enumerator.Current.Entry.JobId);
+
+        await cts.CancelAsync();
+        await enumerator.DisposeAsync();
+        Assert.Equal(0, _buffer.SubscriberCount);
+    }
+
+    [Fact]
+    public async Task StreamSubscribesBeforeSnapshotAndDeduplicatesOverlap()
+    {
+        var enteredLookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseLookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new BlockingJobStore(enteredLookup, releaseLookup);
+        var service = new UiLogService(_buffer, store);
+
+        Log("Initial item entry.", LogSeverity.Information, (LogScopes.ItemRef, "item-1"));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var enumerator = service
+            .StreamAsync(after: 0, LogSeverity.Information, contains: null, job: null, limit: 100, cts.Token)
+            .GetAsyncEnumerator(cts.Token);
+
+        var firstMove = enumerator.MoveNextAsync().AsTask();
+        await enteredLookup.Task;
+
+        // Already subscribed before Snapshot completed; entries arriving now must be delivered once after Ready.
+        Assert.Equal(1, _buffer.SubscriberCount);
+        Log("Arrived during snapshot enrichment.", LogSeverity.Information);
+        releaseLookup.SetResult();
+
+        Assert.True(await firstMove);
+        Assert.Equal((1L, "j_99"), (enumerator.Current.Entry!.Sequence, enumerator.Current.Entry.JobId));
+
+        Assert.True(await enumerator.MoveNextAsync());
+        Assert.Equal(1L, enumerator.Current.ReadyLastSequence);
+
+        Assert.True(await enumerator.MoveNextAsync());
+        Assert.Equal((2L, "Arrived during snapshot enrichment."), (enumerator.Current.Entry!.Sequence, enumerator.Current.Entry.Message));
+
+        await cts.CancelAsync();
+        await enumerator.DisposeAsync();
+        Assert.Equal(0, _buffer.SubscriberCount);
+    }
+
+    private sealed class BlockingJobStore(
+        TaskCompletionSource enteredLookup,
+        TaskCompletionSource releaseLookup) : IJobStore
+    {
+        public async Task<IReadOnlyDictionary<string, string>> GetJobIdsByItemAsync(
+            IReadOnlyCollection<string> itemRefs, CancellationToken cancellationToken)
+        {
+            enteredLookup.TrySetResult();
+            await releaseLookup.Task.WaitAsync(cancellationToken);
+            return itemRefs.ToDictionary(r => r, _ => "j_99", StringComparer.Ordinal);
+        }
+
+        public Task<JobRecord> CreateAsync(JobRecord job, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<JobRecord>> CreateGroupAsync(IReadOnlyList<JobRecord> releases, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<JobRecord?> GetAsync(int id, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<JobRecord>> GetGroupAsync(int groupId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<JobRecord?> FindActiveAsync(string provider, string itemRef, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<IReadOnlyList<JobRecord>>> ListGroupsAsync(int limit, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyDictionary<JobStatus, int>> CountByStatusAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<JobRecord>> GetPlacementJobsAsync(string provider, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyDictionary<string, JobRecord>> GetLatestByItemRefsAsync(string provider, IReadOnlyCollection<string> itemRefs, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool> TryUpdateAsync(JobRecord updated, JobStatus expectedStatus, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
 }

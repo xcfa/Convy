@@ -3,6 +3,7 @@ import { api, type Level, type LogEntry } from "../api";
 import { Empty, ErrorBanner } from "../components";
 import { dateTimeText, timeText } from "../format";
 import { href, navigate } from "../route";
+import { useEventSource } from "../useEventSource";
 
 const levels: Level[] = ["Verbose", "Debug", "Information", "Warning", "Error", "Fatal"];
 const keep = 2000;
@@ -37,11 +38,15 @@ export function Logs({ job }: { job: string }) {
   const [grouped, setGrouped] = useState(false);
   const [copied, setCopied] = useState(false);
   const [entries, setEntries] = useState<LogEntry[]>([]);
-  const [error, setError] = useState<string>();
+  const [fetchError, setFetchError] = useState<string>();
   const [loaded, setLoaded] = useState(false);
   const lastSeq = useRef(0);
   const list = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+
+  const filterKey = `${level}\0${query}\0${job}`;
+  const [resume, setResume] = useState<{ key: string; after: number }>({ key: filterKey, after: 0 });
+  const prevFilterKey = useRef(filterKey);
 
   // Debounce typing into the search box.
   useEffect(() => {
@@ -49,44 +54,85 @@ export function Logs({ job }: { job: string }) {
     return () => window.clearTimeout(timer);
   }, [search]);
 
-  // A new filter starts from scratch…
+  // A new filter starts from scratch; if paused, fetch a one-shot snapshot so filters still work.
   useEffect(() => {
+    const changed = prevFilterKey.current !== filterKey;
+    prevFilterKey.current = filterKey;
+    if (!changed) return;
+
     lastSeq.current = 0;
     setEntries([]);
+    setFetchError(undefined);
     setLoaded(false);
-  }, [level, query, job]);
 
-  // …then only entries newer than the last one shown are fetched.
-  useEffect(() => {
+    if (follow) return;
+
     let stopped = false;
-
-    async function poll() {
-      try {
-        const page = await api.logs(lastSeq.current, level, query, job);
+    void api
+      .logs(0, level, query, job)
+      .then((page) => {
         if (stopped) return;
         lastSeq.current = page.last_seq;
-        if (page.entries.length > 0) {
-          setEntries((current) => [...current, ...page.entries].slice(-keep));
-        }
-        setError(undefined);
-      } catch (e) {
-        if (!stopped) setError(e instanceof Error ? e.message : String(e));
-      } finally {
+        setEntries(page.entries.slice(-keep));
+        setFetchError(undefined);
+      })
+      .catch((e) => {
+        if (!stopped) setFetchError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
         if (!stopped) setLoaded(true);
-      }
-    }
+      });
 
-    void poll();
-    if (!follow) return () => void (stopped = true);
-
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void poll();
-    }, 2000);
     return () => {
       stopped = true;
-      window.clearInterval(timer);
     };
-  }, [level, query, job, follow]);
+  }, [filterKey, follow, level, query, job]);
+
+  const effectiveAfter = resume.key === filterKey ? resume.after : 0;
+  const streamUrl = follow ? api.logsStreamUrl(effectiveAfter, level, query, job) : null;
+
+  const { error: streamError } = useEventSource(streamUrl, {
+    handlers: {
+      log: (event) => {
+        try {
+          const entry = JSON.parse(event.data) as LogEntry;
+          lastSeq.current = Math.max(lastSeq.current, entry.seq);
+          setEntries((current) => {
+            if (current.some((item) => item.seq === entry.seq)) return current;
+            return [...current, entry].slice(-keep);
+          });
+          setFetchError(undefined);
+        } catch {
+          // Ignore malformed event payloads.
+        }
+      },
+      ready: (event) => {
+        try {
+          const payload = JSON.parse(event.data) as { last_seq?: number };
+          if (typeof payload.last_seq === "number") {
+            lastSeq.current = Math.max(lastSeq.current, payload.last_seq);
+          }
+        } catch {
+          // Ignore malformed ready payload.
+        }
+        setFetchError(undefined);
+        setLoaded(true);
+      },
+    },
+    onError: () => {
+      setLoaded(true);
+    },
+  });
+
+  const error = follow ? streamError : fetchError;
+
+  function toggleFollow(next: boolean) {
+    if (next) {
+      setResume({ key: filterKey, after: lastSeq.current });
+      setFetchError(undefined);
+    }
+    setFollow(next);
+  }
 
   const groups = useMemo(() => (grouped ? groupByJob(entries) : [{ jobId: null, entries }]), [entries, grouped]);
 
@@ -156,7 +202,7 @@ export function Logs({ job }: { job: string }) {
           <input type="checkbox" checked={grouped} onChange={(e) => setGrouped(e.target.checked)} /> Group by job
         </label>
         <label className="check">
-          <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> Follow
+          <input type="checkbox" checked={follow} onChange={(e) => toggleFollow(e.target.checked)} /> Follow
         </label>
         <div className="segmented" role="group" aria-label="View">
           {views.map((v) => (

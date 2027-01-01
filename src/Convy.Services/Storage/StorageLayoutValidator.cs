@@ -3,6 +3,7 @@ using Convy.PathExpressions.Mappings;
 using Convy.Services.Downloads;
 using Convy.Services.Jobs;
 using Convy.Services.Rules;
+using Convy.Services.Ui;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -11,7 +12,13 @@ namespace Convy.Services.Storage;
 /// <summary>Result of the last storage layout check, shared with the health check.</summary>
 public sealed class StorageLayoutStatus
 {
+    private readonly IUiStatusNotifier? _statusNotifier;
     private volatile Snapshot _current = new([], [], null);
+
+    public StorageLayoutStatus(IUiStatusNotifier? statusNotifier = null)
+    {
+        _statusNotifier = statusNotifier;
+    }
 
     /// <summary>Problems found by the last check (empty when the layout is fine).</summary>
     public IReadOnlyList<string> Problems => _current.Problems;
@@ -22,8 +29,11 @@ public sealed class StorageLayoutStatus
     /// <summary>When the last check ran, or <c>null</c> before the first one.</summary>
     public DateTimeOffset? CheckedAt => _current.CheckedAt;
 
-    public void Set(IReadOnlyList<string> problems, IReadOnlyList<string> notChecked, DateTimeOffset checkedAt) =>
+    public void Set(IReadOnlyList<string> problems, IReadOnlyList<string> notChecked, DateTimeOffset checkedAt)
+    {
         _current = new Snapshot(problems, notChecked, checkedAt);
+        _statusNotifier?.Notify();
+    }
 
     private sealed record Snapshot(IReadOnlyList<string> Problems, IReadOnlyList<string> Unchecked, DateTimeOffset? CheckedAt);
 }
