@@ -11,6 +11,7 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Convy.Services.Captcha;
+using Convy.Services.Extensions;
 using Convy.Ui;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -26,7 +27,7 @@ namespace Convy.Captcha;
 /// <see cref="CaptchaRelay"/> for API clients, this one is behind the UI's sign-in and lets only the few messages a
 /// window needs go up: a tab cannot register as an automatic solver or name itself.
 /// </summary>
-public sealed class CaptchaWindowRelay
+public sealed class CaptchaWindowRelay : IDisposable
 {
     /// <summary>Where the sockets are mapped.</summary>
     public const string Prefix = "/api/ui/captcha";
@@ -48,11 +49,17 @@ public sealed class CaptchaWindowRelay
 
     private static readonly HashSet<string> SolverUp = ["accept", "decline"];
     private static readonly HashSet<string> ScreenUp = ["take", "input", "done"];
+    private static readonly WebSocketPipeOptions SolverPipeOptions = CreatePipeOptions(SolverUp);
+    private static readonly WebSocketPipeOptions ScreenPipeOptions = CreatePipeOptions(ScreenUp);
 
     private readonly CaptchaRelay _relay;
     private readonly IOptionsMonitor<CaptchaOptions> _options;
     private readonly Func<IEnumerable<string>> _domains;
     private readonly ILogger<CaptchaWindowRelay> _logger;
+    private readonly ExtensionHost? _extensions;
+    private readonly object _solversLock = new();
+    private readonly List<ActiveSolver> _solvers = [];
+    private int _disposed;
 
     /// <param name="relay">Opens the service's sockets with Convy's key.</param>
     /// <param name="domains">The extensions' domains, the ones the tab passes checks for.</param>
@@ -65,12 +72,84 @@ public sealed class CaptchaWindowRelay
         _logger = logger;
     }
 
+    /// <param name="relay">Opens the service's sockets with Convy's key.</param>
+    /// <param name="extensions">The extension host providing solver domains and change notifications.</param>
+    public CaptchaWindowRelay(
+        CaptchaRelay relay, IOptionsMonitor<CaptchaOptions> options, ExtensionHost extensions, ILogger<CaptchaWindowRelay> logger)
+        : this(relay, options, () => extensions.Domains, logger)
+    {
+        _extensions = extensions;
+        _extensions.Changed += NotifyDomainsChanged;
+    }
+
     /// <summary>Maps the sockets at <see cref="Prefix"/> behind the UI's policy; the app needs <c>UseWebSockets</c>.</summary>
     public static void Map(IEndpointRouteBuilder app)
     {
         var group = app.MapGroup(Prefix).RequireAuthorization(UiSetup.Policy).ExcludeFromDescription();
         group.MapGet("/solvers/connect", (HttpContext http, CaptchaWindowRelay relay) => relay.SolverAsync(http));
         group.MapGet("/challenges/{id:guid}/screen", (HttpContext http, Guid id, CaptchaWindowRelay relay) => relay.ScreenAsync(http, id));
+    }
+
+    /// <summary>
+    /// Re-evaluates the normalized extension domains and cleanly closes any active solver socket whose registered
+    /// domains no longer match so open UI tabs reconnect and receive an updated <c>hello</c>.
+    /// </summary>
+    public void NotifyDomainsChanged()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        var current = Domains();
+        List<ActiveSolver>? toClose = null;
+        lock (_solversLock)
+        {
+            for (var i = _solvers.Count - 1; i >= 0; i--)
+            {
+                if (!_solvers[i].Domains.SetEquals(current))
+                {
+                    toClose ??= [];
+                    toClose.Add(_solvers[i]);
+                    _solvers.RemoveAt(i);
+                }
+            }
+        }
+
+        if (toClose is null)
+        {
+            return;
+        }
+
+        foreach (var solver in toClose)
+        {
+            _ = CloseSolverAsync(solver.Pipe);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        if (_extensions is not null)
+        {
+            _extensions.Changed -= NotifyDomainsChanged;
+        }
+
+        List<ActiveSolver> active;
+        lock (_solversLock)
+        {
+            active = [.. _solvers];
+            _solvers.Clear();
+        }
+
+        foreach (var solver in active)
+        {
+            _ = CloseSolverAsync(solver.Pipe);
+        }
     }
 
     private async Task SolverAsync(HttpContext http)
@@ -82,21 +161,24 @@ public sealed class CaptchaWindowRelay
 
         using (client)
         {
-            await using var link = await OpenAsync(client, "solvers/connect", CloseUnavailable, http.RequestAborted).ConfigureAwait(false);
-            if (link is null)
+            using var upstream = await OpenAsync(client, "solvers/connect", CloseUnavailable, http.RequestAborted).ConfigureAwait(false);
+            if (upstream is null)
             {
                 return;
             }
 
+            using var pipe = new WebSocketPipe(client, upstream, SolverPipeOptions);
+            var domains = Domains();
             try
             {
-                await link.SendUpAsync(new JsonObject
+                var hello = new JsonObject
                 {
                     ["type"] = "hello",
                     ["name"] = SolverName,
                     ["kind"] = "interactive",
-                    ["domains"] = new JsonArray(Domains().Select(d => (JsonNode?)d).ToArray()),
-                }, http.RequestAborted).ConfigureAwait(false);
+                    ["domains"] = new JsonArray(domains.Select(d => (JsonNode?)d).ToArray()),
+                };
+                await pipe.SendUpAsync(Encoding.UTF8.GetBytes(hello.ToJsonString()), http.RequestAborted).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (http.RequestAborted.IsCancellationRequested)
             {
@@ -109,7 +191,31 @@ public sealed class CaptchaWindowRelay
                 return;
             }
 
-            await link.RunAsync(SolverUp, http.RequestAborted).ConfigureAwait(false);
+            var solver = new ActiveSolver(pipe, domains);
+            lock (_solversLock)
+            {
+                if (Volatile.Read(ref _disposed) == 0)
+                {
+                    _solvers.Add(solver);
+                }
+            }
+
+            try
+            {
+                if (Volatile.Read(ref _disposed) != 0 || !domains.SetEquals(Domains()))
+                {
+                    await pipe.CloseAsync(WebSocketCloseStatus.NormalClosure, "domains changed").ConfigureAwait(false);
+                }
+
+                await pipe.RunAsync(http.RequestAborted).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_solversLock)
+                {
+                    _solvers.Remove(solver);
+                }
+            }
         }
     }
 
@@ -122,13 +228,14 @@ public sealed class CaptchaWindowRelay
 
         using (client)
         {
-            await using var link = await OpenAsync(client, $"challenges/{id}/screen", CloseNotFound, http.RequestAborted).ConfigureAwait(false);
-            if (link is null)
+            using var upstream = await OpenAsync(client, $"challenges/{id}/screen", CloseNotFound, http.RequestAborted).ConfigureAwait(false);
+            if (upstream is null)
             {
                 return;
             }
 
-            await link.RunAsync(ScreenUp, http.RequestAborted).ConfigureAwait(false);
+            using var pipe = new WebSocketPipe(client, upstream, ScreenPipeOptions);
+            await pipe.RunAsync(http.RequestAborted).ConfigureAwait(false);
         }
     }
 
@@ -163,7 +270,7 @@ public sealed class CaptchaWindowRelay
         new(_domains().Select(d => d.Trim().TrimStart('.').ToLowerInvariant()).Where(d => d.Length > 0), StringComparer.Ordinal);
 
     /// <summary>The service's socket at <paramref name="path"/>; null — the browser's is closed with the reason.</summary>
-    private async Task<Link?> OpenAsync(WebSocket client, string path, int notFound, CancellationToken ct)
+    private async Task<WebSocket?> OpenAsync(WebSocket client, string path, int notFound, CancellationToken ct)
     {
         if (_options.CurrentValue.Upstream is not { } upstream)
         {
@@ -175,7 +282,7 @@ public sealed class CaptchaWindowRelay
         var url = new UriBuilder(new Uri(service, path)) { Scheme = service.Scheme == Uri.UriSchemeHttps ? "wss" : "ws" }.Uri;
         try
         {
-            return new Link(client, await _relay.ConnectWebSocket(url, key, ct).ConfigureAwait(false));
+            return await _relay.ConnectWebSocket(url, key, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -211,203 +318,45 @@ public sealed class CaptchaWindowRelay
         }
     }
 
-    /// <summary>The browser's socket and the service's, relayed until either side closes.</summary>
-    private sealed class Link(WebSocket client, WebSocket upstream) : IAsyncDisposable
+    private static async Task CloseSolverAsync(WebSocketPipe pipe)
     {
-        // The browser's messages and the hello both go up, the service's messages and the relay's closes both go
-        // down: one send at a time on each socket.
-        private readonly SemaphoreSlim _up = new(1, 1);
-        private readonly SemaphoreSlim _down = new(1, 1);
-
-        public Task SendUpAsync(JsonNode message, CancellationToken ct) =>
-            SendUpAsync(Encoding.UTF8.GetBytes(message.ToJsonString()), ct);
-
-        private async Task SendUpAsync(ReadOnlyMemory<byte> message, CancellationToken ct)
+        try
         {
-            await _up.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                await upstream.SendAsync(message, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                _up.Release();
-            }
+            await pipe.CloseAsync(WebSocketCloseStatus.NormalClosure, "domains changed").ConfigureAwait(false);
         }
-
-        public async Task RunAsync(IReadOnlySet<string> allowed, CancellationToken ct)
+        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or IOException or ObjectDisposedException)
         {
-            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var down = DownAsync(stop.Token);
-            var up = UpAsync(allowed, stop.Token);
-            await Task.WhenAny(down, up).ConfigureAwait(false);
-            // The service's socket broke (a restart, a reset): the browser hears it now, not as an abort later.
-            if (down.IsFaulted)
-            {
-                await CloseDownAsync((WebSocketCloseStatus)CloseUnavailable, "the service of checks is unavailable").ConfigureAwait(false);
-            }
-
-            // The browser's socket broke (a tab gone without a close): the service hears it now too.
-            if (up.IsFaulted)
-            {
-                await Quietly(CloseUpAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None)).ConfigureAwait(false);
-            }
-
-            // One side closed and its close went on: the other's answer to it ends the second copy. A cancelled
-            // receive would abort the socket instead of closing it.
-            await Task.WhenAny(Task.WhenAll(down, up), Task.Delay(TimeSpan.FromSeconds(5), CancellationToken.None)).ConfigureAwait(false);
-            await stop.CancelAsync().ConfigureAwait(false);
-            await Task.WhenAll(Quietly(down), Quietly(up)).ConfigureAwait(false);
-            await CloseAsync(client, (int)WebSocketCloseStatus.NormalClosure, "").ConfigureAwait(false);
-            await CloseAsync(upstream, (int)WebSocketCloseStatus.NormalClosure, "").ConfigureAwait(false);
-        }
-
-        /// <summary>The service's messages to the browser as they are (frames come in pieces), until either closes.</summary>
-        private async Task DownAsync(CancellationToken ct)
-        {
-            var buffer = new byte[64 * 1024];
-            while (true)
-            {
-                var result = await upstream.ReceiveAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
-                if (result.MessageType == WebSocketMessageType.Close)
-                {
-                    await CloseDownAsync(upstream.CloseStatus ?? WebSocketCloseStatus.NormalClosure, upstream.CloseStatusDescription).ConfigureAwait(false);
-                    return;
-                }
-
-                await _down.WaitAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    await client.SendAsync(buffer.AsMemory(0, result.Count), result.MessageType, result.EndOfMessage, ct).ConfigureAwait(false);
-                }
-                finally
-                {
-                    _down.Release();
-                }
-            }
-        }
-
-        /// <summary>The browser's messages to the service: whole JSON objects whose <c>type</c> is allowed, the rest dropped.</summary>
-        private async Task UpAsync(IReadOnlySet<string> allowed, CancellationToken ct)
-        {
-            var buffer = new byte[MaxUpMessage];
-            while (true)
-            {
-                var count = 0;
-                ValueWebSocketReceiveResult result;
-                while (true)
-                {
-                    result = await client.ReceiveAsync(buffer.AsMemory(count), ct).ConfigureAwait(false);
-                    count += result.Count;
-                    if (result.EndOfMessage || result.MessageType == WebSocketMessageType.Close)
-                    {
-                        break;
-                    }
-
-                    if (count == buffer.Length)
-                    {
-                        await CloseDownAsync(WebSocketCloseStatus.MessageTooBig, "message too big").ConfigureAwait(false);
-                        await CloseUpAsync(WebSocketCloseStatus.NormalClosure, null, ct).ConfigureAwait(false);
-                        return;
-                    }
-                }
-
-                if (result.MessageType == WebSocketMessageType.Close)
-                {
-                    // The browser's own code and reason stay here: the service hears a plain close.
-                    await CloseUpAsync(WebSocketCloseStatus.NormalClosure, null, ct).ConfigureAwait(false);
-                    return;
-                }
-
-                if (result.MessageType == WebSocketMessageType.Text && Allowed(buffer.AsMemory(0, count), allowed) is { } message)
-                {
-                    await SendUpAsync(message, ct).ConfigureAwait(false);
-                }
-            }
-        }
-
-        /// <summary>Closes the browser's output (once; a socket closed already is left as it is).</summary>
-        private async Task CloseDownAsync(WebSocketCloseStatus status, string? description)
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            try
-            {
-                await _down.WaitAsync(timeout.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-
-            try
-            {
-                if (client.State is WebSocketState.Open or WebSocketState.CloseReceived)
-                {
-                    await client.CloseOutputAsync(status, description, timeout.Token).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or IOException)
-            {
-            }
-            finally
-            {
-                _down.Release();
-            }
-        }
-
-        private async Task CloseUpAsync(WebSocketCloseStatus status, string? description, CancellationToken ct)
-        {
-            await _up.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                if (upstream.State is WebSocketState.Open or WebSocketState.CloseReceived)
-                {
-                    await upstream.CloseOutputAsync(status, description, ct).ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                _up.Release();
-            }
-        }
-
-        /// <summary>
-        /// The message as it goes up, written again from what was checked (the service reads JSON its own way, so the
-        /// bytes it gets are the ones judged); null — not a JSON object with an allowed <c>type</c>, or a duplicate key.
-        /// </summary>
-        private static byte[]? Allowed(ReadOnlyMemory<byte> message, IReadOnlySet<string> allowed)
-        {
-            try
-            {
-                // Written inside the check: a lone surrogate parses but does not write, and is dropped like the rest.
-                return JsonNode.Parse(message.Span) is JsonObject node
-                    && node["type"] is JsonValue type && type.TryGetValue<string>(out var name) && allowed.Contains(name)
-                    ? Encoding.UTF8.GetBytes(node.ToJsonString())
-                    : null;
-            }
-            catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
-            {
-                return null;
-            }
-        }
-
-        private static async Task Quietly(Task task)
-        {
-            try
-            {
-                await task.ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException)
-            {
-            }
-        }
-
-        public ValueTask DisposeAsync()
-        {
-            upstream.Dispose();
-            _up.Dispose();
-            _down.Dispose();
-            return ValueTask.CompletedTask;
         }
     }
+
+    private static WebSocketPipeOptions CreatePipeOptions(IReadOnlySet<string> allowed) => new()
+    {
+        DownFaultStatus = (WebSocketCloseStatus)CloseUnavailable,
+        DownFaultReason = "the service of checks is unavailable",
+        ForwardClientClose = false,
+        MaxUpMessageBytes = MaxUpMessage,
+        TransformUp = message => Allowed(message, allowed),
+    };
+
+    /// <summary>
+    /// The message as it goes up, written again from what was checked (the service reads JSON its own way, so the
+    /// bytes it gets are the ones judged); null — not a JSON object with an allowed <c>type</c>, or a duplicate key.
+    /// </summary>
+    private static byte[]? Allowed(ReadOnlyMemory<byte> message, IReadOnlySet<string> allowed)
+    {
+        try
+        {
+            // Written inside the check: a lone surrogate parses but does not write, and is dropped like the rest.
+            return JsonNode.Parse(message.Span) is JsonObject node
+                && node["type"] is JsonValue type && type.TryGetValue<string>(out var name) && allowed.Contains(name)
+                ? Encoding.UTF8.GetBytes(node.ToJsonString())
+                : null;
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private sealed record ActiveSolver(WebSocketPipe Pipe, SortedSet<string> Domains);
 }

@@ -137,12 +137,15 @@ public class ContentSourceTests
     }
 
     [Fact]
-    public async Task ATorrentFileIsReadARedirectOffTheSourcesHostsGoesWithoutItsKeyAndAnAddressOffThemIsRefused()
+    public async Task ATorrentFileIsReadCoveredOriginSwitchDropsItsKeyAndOffHostAddressOrRedirectIsRefused()
     {
         var web = Indexers();
         web.Bytes("http://indexers.test/dl/8", Encoding.ASCII.GetBytes("torrent:" + Hash), "application/x-bittorrent");
         web.Answer("http://indexers.test/dl/9", _ => new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = new Uri("http://tracker.test/t") } });
         web.Bytes("http://tracker.test/t", Encoding.ASCII.GetBytes("torrent:" + Hash), "application/x-bittorrent");
+        web.Answer("http://indexers.test/dl/10", _ => new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = new Uri("https://indexers.test/t") } });
+        web.Bytes("https://indexers.test/t", Encoding.ASCII.GetBytes("torrent:" + Hash), "application/x-bittorrent");
+        web.Answer("http://indexers.test/dl/11", _ => new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = new Uri("ftp://indexers.test/t") } });
         using var host = Extensions.ContentHost(web, torrents: new FakeTorrents());
         var indexer = (await AllAsync(host)).Single(s => s.Id == "test-indexers-1");
 
@@ -153,11 +156,24 @@ public class ContentSourceTests
         Assert.Equal(["Release/01.mkv"], listing.Files.Select(f => f.Path));
         Assert.NotNull(listing.TorrentFile);
 
-        var redirected = Assert.IsType<TorrentPayload>(await indexer.ResolveAsync("http://indexers.test/dl/9", CancellationToken.None));
-        Assert.Equal(Hash, redirected.InfoHash);
-        Assert.Equal("indexer-key", FakeSiteHandler.Header(web.Requests.Last(r => r.RequestUri!.AbsolutePath == "/dl/9"), "X-Api-Key"));
-        Assert.Null(FakeSiteHandler.Header(web.Requests.Single(r => r.RequestUri!.Host == "tracker.test"), "X-Api-Key"));
+        // An HTTP/HTTPS redirect to an uncovered host is refused before the hop is sent.
+        var refusedRedirect = await Assert.ThrowsAsync<SourceException>(() => indexer.ResolveAsync("http://indexers.test/dl/9", CancellationToken.None));
+        Assert.Equal(SourceErrorKind.Error, refusedRedirect.Kind);
+        Assert.Contains("may not fetch http://tracker.test", refusedRedirect.Message);
+        Assert.DoesNotContain(web.Requested, u => u.Contains("tracker.test", StringComparison.Ordinal));
 
+        // A redirect to another covered origin succeeds without leaking X-Api-Key.
+        var redirected = Assert.IsType<TorrentPayload>(await indexer.ResolveAsync("http://indexers.test/dl/10", CancellationToken.None));
+        Assert.Equal(Hash, redirected.InfoHash);
+        Assert.Equal("indexer-key", FakeSiteHandler.Header(web.Requests.Last(r => r.RequestUri!.AbsoluteUri == "http://indexers.test/dl/10"), "X-Api-Key"));
+        Assert.Null(FakeSiteHandler.Header(web.Requests.Single(r => r.RequestUri!.AbsoluteUri == "https://indexers.test/t"), "X-Api-Key"));
+
+        // Non-HTTP/HTTPS redirect keeps its unsupported-scheme error message.
+        var badScheme = await Assert.ThrowsAsync<SourceException>(() => indexer.ResolveAsync("http://indexers.test/dl/11", CancellationToken.None));
+        Assert.Equal(SourceErrorKind.Error, badScheme.Kind);
+        Assert.Contains("unsupported 'ftp:'", badScheme.Message);
+
+        // An initial address off the source's hosts is refused before sending.
         var refused = await Assert.ThrowsAsync<SourceException>(() => indexer.ResolveAsync("http://elsewhere.test/t", CancellationToken.None));
         Assert.Contains("may not fetch http://elsewhere.test", refused.Message);
         Assert.DoesNotContain(web.Requested, u => u.Contains("elsewhere", StringComparison.Ordinal));

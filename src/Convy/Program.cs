@@ -319,11 +319,11 @@ public class Program
 		// /api/captcha relays its API to Convy's clients (Shizuka) with Convy's key.
 		builder.Services.AddOptions<CaptchaOptions>().Bind(builder.Configuration.GetSection(CaptchaOptions.SectionName));
 		builder.Services.AddSingleton<CaptchaRelay>();
-		// The UI's tab passes the checks of the extensions' domains (they load once, at the start).
+		// The UI's tab passes the checks of the extensions' domains and reconnects if loaded extensions change them.
 		builder.Services.AddSingleton(sp => new CaptchaWindowRelay(
 			sp.GetRequiredService<CaptchaRelay>(),
 			sp.GetRequiredService<IOptionsMonitor<CaptchaOptions>>(),
-			() => sp.GetRequiredService<ExtensionHost>().Domains,
+			sp.GetRequiredService<ExtensionHost>(),
 			sp.GetRequiredService<ILogger<CaptchaWindowRelay>>()));
 
 		// Source extensions (/data/extensions): Shizuka's packages, each in its own load context; their sources that
