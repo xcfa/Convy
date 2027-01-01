@@ -208,6 +208,54 @@ public sealed class OpdsDownloaderTests : IDisposable
         await Assert.ThrowsAsync<ConvyRequestException>(() =>
             _downloader.AddAsync(Book(), new FileSelection(["other.pdf"]), new AddOptions(null), CancellationToken.None));
     }
+
+    [Theory]
+    [InlineData(OpdsDownloadState.Queued)]
+    [InlineData(OpdsDownloadState.Downloading)]
+    [InlineData(OpdsDownloadState.Retrying)]
+    public async Task AddAsyncDoesNotOverwriteOrReEnqueueActiveDownload(OpdsDownloadState activeState)
+    {
+        var initialTime = _time.Now;
+        var itemRef = "test-books/b5";
+        await _store.SaveAsync(new OpdsDownload
+        {
+            ItemRef = itemRef,
+            CatalogId = "test-books",
+            Folder = "Автор - Книга",
+            SavePath = Path.Combine(_downloads, "test-books", "b5"),
+            Category = "original-category",
+            Files = [new OpdsDownloadFile("Автор - Книга.epub", "https://books.test/b/5/epub", null, false, 0, true, false, 0)],
+            Fallback = true,
+            State = activeState,
+            CreatedAt = initialTime,
+            UpdatedAt = initialTime,
+        }, CancellationToken.None);
+
+        _time.Now += TimeSpan.FromMinutes(5);
+
+        var returned = await _downloader.AddAsync(Book(), FileSelection.All, new AddOptions("new-category"), CancellationToken.None);
+
+        Assert.Equal(itemRef, returned);
+        var stored = (await _store.GetAsync(itemRef, CancellationToken.None))!;
+        Assert.Equal(activeState, stored.State);
+        Assert.Equal("original-category", stored.Category);
+        Assert.Equal(initialTime, stored.UpdatedAt);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        var dequeued = new List<string>();
+        try
+        {
+            await foreach (var queuedItem in _queue.ReadAllAsync(cts.Token))
+            {
+                dequeued.Add(queuedItem);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        Assert.Empty(dequeued);
+    }
 }
 
 public class SourceExceptionTests

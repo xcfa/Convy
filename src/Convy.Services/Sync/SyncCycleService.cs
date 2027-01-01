@@ -1,3 +1,4 @@
+using System.Globalization;
 using Convy.Data.Context;
 using Convy.Data.Entities;
 using Convy.Infrastructure.Helpers;
@@ -46,6 +47,7 @@ public sealed class SyncCycleService
 
     private long _lastRulesVersion;
     private bool _storageCheckPending = true;
+    private readonly Dictionary<(string Provider, string ItemRef), int> _manualAttempts = new();
 
     public SyncCycleService(
         IDownloaderResolver downloaders,
@@ -110,6 +112,7 @@ public sealed class SyncCycleService
             // Rules changed: forget skipped items so they are re-emitted below and
             // re-evaluated against the new rules.
             await _tracker.ClearSkippedAsync(cancellationToken).ConfigureAwait(false);
+            _manualAttempts.Clear();
             _lastRulesVersion = rules.Version;
             _storageCheckPending = true;
         }
@@ -198,6 +201,20 @@ public sealed class SyncCycleService
             return (items.Count, 0);
         }
 
+        // Unmatched changes may belong to a terminal (Completed/Failed) job excluded from
+        // GetPlacementJobsAsync; look them up so they do not fall back to manual placement
+        // after a restart or rules reload.
+        var unmatched = work.Where(itemRef => !jobsByItem.ContainsKey(itemRef)).ToList();
+        if (unmatched.Count > 0)
+        {
+            var terminalJobs = await _jobStore.GetLatestByItemRefsAsync(provider, unmatched, cancellationToken)
+                .ConfigureAwait(false);
+            foreach (var (itemRef, job) in terminalJobs)
+            {
+                jobsByItem.TryAdd(itemRef, job);
+            }
+        }
+
         _logger.LogInformation("{Count} {Provider} change(s) to process.", work.Count, provider);
 
         await using var context = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
@@ -209,24 +226,39 @@ public sealed class SyncCycleService
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            var isJob = jobsByItem.TryGetValue(itemRef, out var job);
+            var manualKey = (provider, itemRef);
+
             try
             {
-                var outcome = jobsByItem.TryGetValue(itemRef, out var job)
-                    ? await ProcessJobAsync(downloader, context, job, rules, webhookBatch, cancellationToken).ConfigureAwait(false)
+                var outcome = isJob
+                    ? await ProcessJobAsync(downloader, context, job!, rules, webhookBatch, cancellationToken).ConfigureAwait(false)
                     : await ProcessManualAsync(downloader, context, itemRef, rules, webhookBatch, cancellationToken).ConfigureAwait(false);
 
                 switch (outcome)
                 {
                     case ProcessOutcome.Handled:
+                        if (!isJob)
+                        {
+                            _manualAttempts.Remove(manualKey);
+                        }
                         processed.Add(itemRef);
                         break;
 
                     case ProcessOutcome.NoMatch:
+                        if (!isJob)
+                        {
+                            _manualAttempts.Remove(manualKey);
+                        }
                         skipped.Add(itemRef);
                         break;
 
                     case ProcessOutcome.Retry:
-                        // Neither confirmed nor skipped -> re-emitted on a later cycle.
+                        if (!isJob && RecordManualFailure(provider, itemRef))
+                        {
+                            skipped.Add(itemRef);
+                        }
+                        // Otherwise neither confirmed nor skipped -> re-emitted on a later cycle.
                         break;
                 }
             }
@@ -240,6 +272,11 @@ public sealed class SyncCycleService
                 // advance this item's baseline.
                 _logger.LogError(ex, "Failed to process {Provider} item {ItemRef}.", provider, itemRef);
                 webhookBatch.Errors.Add(new WebhookError(itemRef, ex.Message));
+
+                if (!isJob && RecordManualFailure(provider, itemRef))
+                {
+                    skipped.Add(itemRef);
+                }
             }
         }
 
@@ -273,7 +310,7 @@ public sealed class SyncCycleService
         {
             var current = job;
 
-            if (!job.Status.IsTerminal())
+            if (!job.Status.IsTerminal() && !job.Status.IsPostProcessing())
             {
                 var observation = JobStatusEvaluator.Observe(job, itemsByRef.GetValueOrDefault(job.ItemRef), now, stalledAfter);
                 var updated = job with
@@ -315,11 +352,25 @@ public sealed class SyncCycleService
         WebhookBatch webhookBatch,
         CancellationToken cancellationToken)
     {
+        if (job.Status == JobStatus.Completed)
+        {
+            // Already completed (including after post-processing): do not re-place or re-stage
+            // when the item is re-emitted (e.g. after a rules reload or restart).
+            return ProcessOutcome.Handled;
+        }
+
         if (job.Status == JobStatus.Failed)
         {
             // A failed job is not placed automatically; it is re-evaluated after a rules
             // change or a restart and skipped again.
             return ProcessOutcome.NoMatch;
+        }
+
+        if (job.Status is JobStatus.HandedOff or JobStatus.Processing or JobStatus.ProcessingFailed)
+        {
+            // Post-processing releases are owned by the external processing loop and must not
+            // be re-evaluated or re-staged on later sync cycles.
+            return ProcessOutcome.Handled;
         }
 
         using var scope = LogScopes.Job(_logger, job);
@@ -408,10 +459,12 @@ public sealed class SyncCycleService
     }
 
     /// <summary>
-    /// Hands a job with an instruction off for processing by an agent: its files are linked into
-    /// its own folder under <c>jobs.processing_path</c> (left where the downloader put them without
-    /// one), and the rule's folder becomes the destination the <c>job_status</c> webhook reports.
-    /// What happens next is up to whoever receives the webhook.
+    /// Hands a job with an instruction off for processing by an agent: its files are staged
+    /// (CoW reflink with copy fallback) into its own folder under <c>jobs.processing_path</c>
+    /// (<c>&lt;job_id&gt;</c> for a single release, <c>&lt;job_id&gt;/&lt;release_id&gt;</c> for
+    /// multi-release jobs; left where the downloader put them without one), and the release
+    /// transitions to <see cref="JobStatus.HandedOff"/>. The rule's folder becomes the destination
+    /// reported in the <c>job_status</c> webhook, API, and MCP tools.
     /// </summary>
     private async Task<ProcessOutcome> HandOffAsync(
         ConvyDbContext context,
@@ -431,30 +484,35 @@ public sealed class SyncCycleService
             _logger.LogInformation(
                 "Job {JobId}: handed off for processing; files stay in '{SavePath}' (jobs.processing_path is not set).",
                 job.JobId, item.SavePath);
-            await CompleteJobAsync(handedOff, rule?.Name, item.SavePath, files, now, cancellationToken).ConfigureAwait(false);
+            await HandOffJobAsync(job, handedOff, rule?.Name, item.SavePath, files, now, cancellationToken).ConfigureAwait(false);
             return ProcessOutcome.Handled;
         }
 
-        var directory = Path.Combine(processingPath.Trim(), job.JobId);
+        var groupId = job.GroupId == 0 ? job.Id : job.GroupId;
+        var group = await _jobStore.GetGroupAsync(groupId, cancellationToken).ConfigureAwait(false);
+        var directory = group.Count > 1
+            ? Path.Combine(processingPath.Trim(), job.JobId, job.Id.ToString(CultureInfo.InvariantCulture))
+            : Path.Combine(processingPath.Trim(), job.JobId);
+
         _logger.LogInformation(
             "Job {JobId}: {Provider} item {ItemRef} handed off for processing in {Directory}; destination {Destination}.",
             job.JobId, item.Provider, item.ItemRef, directory, handedOff.Destination ?? "none");
 
         var links = PlacementPlanner.PlanLinks(files, directory, null);
-        var (_, unfinished) = await LinkOrRetryAsync(context, job, item, links, now, cancellationToken).ConfigureAwait(false);
+        var (_, unfinished) = await LinkOrRetryAsync(context, job, item, links, now, cancellationToken, stage: true, stateToPersist: handedOff).ConfigureAwait(false);
         if (unfinished is { } stop)
         {
             return stop;
         }
 
-        await CompleteJobAsync(handedOff, rule?.Name, directory, files, now, cancellationToken).ConfigureAwait(false);
+        await HandOffJobAsync(job, handedOff, rule?.Name, directory, files, now, cancellationToken).ConfigureAwait(false);
         return ProcessOutcome.Handled;
     }
 
     /// <summary>
-    /// Links what is not linked yet. When something could not be linked, the attempt is counted
-    /// and the job fails after <c>jobs.max_placement_attempts</c>; <c>Unfinished</c> then says
-    /// how the caller should report the item.
+    /// Links (or stages via CoW reflink/copy) what is not placed yet. When something fails, the
+    /// attempt is counted and the job fails after <c>jobs.max_placement_attempts</c>;
+    /// <c>Unfinished</c> then says how the caller should report the item.
     /// </summary>
     private async Task<(LinkOutcome Outcome, ProcessOutcome? Unfinished)> LinkOrRetryAsync(
         ConvyDbContext context,
@@ -462,14 +520,18 @@ public sealed class SyncCycleService
         DownloadItem item,
         IReadOnlyList<PlannedLink> links,
         DateTimeOffset now,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool stage = false,
+        JobRecord? stateToPersist = null)
     {
         // A file counts as placed only when it is linked to this very destination: the item
         // may have been placed elsewhere before (manually, by a rule) and is placed again here.
         var alreadyLinked = await LoadLinkedTargetsAsync(context, item.Provider, item.ItemRef, cancellationToken).ConfigureAwait(false);
         var pending = links.Where(l => !alreadyLinked.Contains((l.Source, l.Destination))).ToList();
 
-        var outcome = _linkingService.LinkPlanned(item.SavePath, pending);
+        var outcome = stage
+            ? _linkingService.StagePlanned(item.SavePath, pending)
+            : _linkingService.LinkPlanned(item.SavePath, pending);
         RecordLinks(context, item, pending, outcome);
 
         if (outcome.AllLinked)
@@ -477,6 +539,7 @@ public sealed class SyncCycleService
             return (outcome, null);
         }
 
+        var persisted = stateToPersist ?? job;
         var attempts = job.PlacementAttempts + 1;
         var maxAttempts = _jobOptions.CurrentValue.MaxPlacementAttempts;
         var reason = outcome.Errors.Count > 0
@@ -494,7 +557,7 @@ public sealed class SyncCycleService
         }
 
         await _transitions.ApplyAsync(
-            job, job with { PlacementAttempts = attempts, Error = reason, UpdatedAt = now }, cancellationToken)
+            job, persisted with { PlacementAttempts = attempts, Error = reason, UpdatedAt = now }, cancellationToken)
             .ConfigureAwait(false);
         return (outcome, ProcessOutcome.Retry);
     }
@@ -578,6 +641,24 @@ public sealed class SyncCycleService
 
         webhookBatch.AddLinked(rule.Name, BuildWebhookProperties(item, targetPath));
         return ProcessOutcome.Handled;
+    }
+
+    private Task HandOffJobAsync(
+        JobRecord current, JobRecord handedOff, string? ruleName, string targetPath, IReadOnlyList<string> placedFiles,
+        DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var updated = handedOff with
+        {
+            Status = JobStatus.HandedOff,
+            Rule = ruleName,
+            TargetPath = targetPath,
+            Error = null,
+            PlacedFiles = current.PlacedFiles is not null && current.PlacedFiles.SequenceEqual(placedFiles) ? current.PlacedFiles : placedFiles,
+            UpdatedAt = now,
+            CompletedAt = null,
+        };
+
+        return _transitions.ApplyAsync(current, updated, cancellationToken);
     }
 
     private Task CompleteJobAsync(
@@ -733,6 +814,24 @@ public sealed class SyncCycleService
         }
 
         return properties;
+    }
+
+    private bool RecordManualFailure(string provider, string itemRef)
+    {
+        var key = (provider, itemRef);
+        var attempts = _manualAttempts.GetValueOrDefault(key) + 1;
+        var maxAttempts = Math.Max(1, _jobOptions.CurrentValue.MaxPlacementAttempts);
+        if (attempts >= maxAttempts)
+        {
+            _manualAttempts.Remove(key);
+            _logger.LogWarning(
+                "{Provider} item {ItemRef}: manual placement failed after {Attempts} attempt(s); marking skipped.",
+                provider, itemRef, attempts);
+            return true;
+        }
+
+        _manualAttempts[key] = attempts;
+        return false;
     }
 
     private enum ProcessOutcome

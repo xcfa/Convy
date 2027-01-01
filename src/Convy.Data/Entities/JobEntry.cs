@@ -67,7 +67,7 @@ namespace Convy.Data.Entities
         public string? MetadataJson { get; set; }
 
         /// <summary>Job status (<c>queued</c>, <c>downloading</c>, …). Concurrency token: writers never overwrite each other.</summary>
-        [MaxLength(16)]
+        [MaxLength(32)]
         [ConcurrencyCheck]
         public required string Status { get; set; }
 

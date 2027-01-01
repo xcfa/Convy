@@ -140,10 +140,12 @@ public class Program
 		builder.Services.AddSingleton<IValidateOptions<SyncOptions>, ValidateSyncOptions>();
 
 		var connectionString = builder.Configuration.GetConnectionString("SQLite");
+		var sqlitePragmaInterceptor = new SqlitePragmaConnectionInterceptor();
 
 		builder.Services.AddDbContextFactory<ConvyDbContext>(dbBuilder =>
 		{
 			dbBuilder.UseSqlite(connectionString);
+			dbBuilder.AddInterceptors(sqlitePragmaInterceptor);
 
 			// SQL command logging is noisy at Information (every query + migration DDL).
 			// Emit it at Debug so it only shows when the log level is lowered on purpose.
@@ -162,6 +164,7 @@ public class Program
 		{
 			dbBuilder.UseSqlite(connectionString,
 				sqlite => sqlite.MigrationsHistoryTable("__EFMigrationsHistorySettings"));
+			dbBuilder.AddInterceptors(sqlitePragmaInterceptor);
 
 			dbBuilder.ConfigureWarnings(w => w.Log((RelationalEventId.CommandExecuted, LogLevel.Debug)));
 
@@ -340,6 +343,7 @@ public class Program
 		}
 
 		builder.Services.AddSingleton<GalleryApiService>();
+		builder.Services.AddSingleton<ProcessingApiService>();
 
 		// Sources are listed in the background, so pages and searches never wait for the providers.
 		builder.Services.AddSingleton<SourceRegistry>();

@@ -8,6 +8,11 @@ namespace Convy.Services.Jobs;
 /// <summary>EF Core implementation of <see cref="IJobStore"/>.</summary>
 public sealed class EfJobStore : IJobStore
 {
+    private static readonly string[] ActiveStatusNames = Enum.GetValues<JobStatus>()
+        .Where(s => !s.IsTerminal())
+        .Select(s => s.ToName())
+        .ToArray();
+
     private readonly IDbContextFactory<ConvyDbContext> _dbFactory;
 
     public EfJobStore(IDbContextFactory<ConvyDbContext> dbFactory) => _dbFactory = dbFactory;
@@ -136,14 +141,39 @@ public sealed class EfJobStore : IJobStore
     {
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
 
-        var cancelled = JobStatus.Cancelled.ToName();
         var entries = await db.Jobs.AsNoTracking()
-            .Where(j => j.Provider == provider && j.Status != cancelled)
+            .Where(j => j.Provider == provider && ActiveStatusNames.Contains(j.Status))
             .OrderBy(j => j.Id)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
         return entries.Select(ToRecord).ToList();
+    }
+
+    public async Task<IReadOnlyDictionary<string, JobRecord>> GetLatestByItemRefsAsync(
+        string provider, IReadOnlyCollection<string> itemRefs, CancellationToken cancellationToken)
+    {
+        if (itemRefs.Count == 0)
+        {
+            return new Dictionary<string, JobRecord>(StringComparer.Ordinal);
+        }
+
+        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+
+        var cancelled = JobStatus.Cancelled.ToName();
+        var entries = await db.Jobs.AsNoTracking()
+            .Where(j => j.Provider == provider && itemRefs.Contains(j.ItemRef) && j.Status != cancelled)
+            .OrderBy(j => j.Id)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var latest = new Dictionary<string, JobRecord>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            latest[entry.ItemRef] = ToRecord(entry);
+        }
+
+        return latest;
     }
 
     public async Task<bool> TryUpdateAsync(JobRecord updated, JobStatus expectedStatus, CancellationToken cancellationToken)

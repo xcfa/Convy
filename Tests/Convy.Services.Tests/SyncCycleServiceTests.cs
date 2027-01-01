@@ -90,6 +90,8 @@ public sealed class SyncCycleServiceTests : IDisposable
 
     private string[] LinkedDestinations() => _fs.Links.Select(l => l.Destination).Order(StringComparer.Ordinal).ToArray();
 
+    private string[] ClonedDestinations() => _fs.Clones.Select(l => l.Destination).Order(StringComparer.Ordinal).ToArray();
+
     [Fact]
     public async Task ManualItemIsPlacedByRulesAsBefore()
     {
@@ -261,28 +263,40 @@ public sealed class SyncCycleServiceTests : IDisposable
 
         await Run();
 
-        // Linked into the job's own folder with the download's structure, not into the rule's folder.
+        // Staged via CoW reflink/copy (not hard-linked) into the job's own folder.
+        Assert.Empty(_fs.Links);
         Assert.Equal(
             [$"/data/processing/{job.JobId}/Movie.2019/Subs/en.srt", $"/data/processing/{job.JobId}/Movie.2019/movie.mkv"],
-            LinkedDestinations());
+            ClonedDestinations());
 
-        var done = await Reload(job);
-        Assert.Equal((JobStatus.Completed, "movies"), (done.Status, done.Rule));
-        Assert.Equal($"/data/processing/{job.JobId}", FakeFileSystem.Norm(done.TargetPath!));
-        Assert.Equal("/data/media/movies/Movie (2019)", FakeFileSystem.Norm(done.Destination!));
-        Assert.Equal(["Movie.2019/Subs/en.srt", "Movie.2019/movie.mkv"], done.PlacedFiles!.Order(StringComparer.Ordinal));
+        var handedOff = await Reload(job);
+        Assert.Equal((JobStatus.HandedOff, "movies"), (handedOff.Status, handedOff.Rule));
+        Assert.Null(handedOff.CompletedAt);
+        Assert.Equal($"/data/processing/{job.JobId}", FakeFileSystem.Norm(handedOff.TargetPath!));
+        Assert.Equal("/data/media/movies/Movie (2019)", FakeFileSystem.Norm(handedOff.Destination!));
+        Assert.Equal(["Movie.2019/Subs/en.srt", "Movie.2019/movie.mkv"], handedOff.PlacedFiles!.Order(StringComparer.Ordinal));
 
         // job_status tells the processing agent; "linked" stays for files placed by a rule.
         Assert.Empty(_webhooks.Batches.SelectMany(b => b.Linked));
-        var completed = _events.Changes[^1].Job;
-        Assert.Equal(JobStatus.Completed, completed.Status);
-        Assert.Equal("Add Russian subtitles.", completed.Instruction);
-        Assert.Equal("/data/media/movies/Movie (2019)", FakeFileSystem.Norm(completed.Destination!));
+        var eventJob = _events.Changes[^1].Job;
+        Assert.Equal(JobStatus.HandedOff, eventJob.Status);
+        Assert.Equal("Add Russian subtitles.", eventJob.Instruction);
+        Assert.Equal("/data/media/movies/Movie (2019)", FakeFileSystem.Norm(eventJob.Destination!));
 
-        // Placing again changes nothing, even after the agent took the files away.
-        _fs.Links.Clear();
+        // Subsequent sync cycles do not re-stage or re-evaluate even if staged files are removed.
+        _fs.Clones.Clear();
+        _fs.Files.RemoveWhere(f => f.StartsWith("/data/processing/", StringComparison.Ordinal));
+        _rules.Yaml = _rules.GetCurrent().Mappings.Rules.Count > 0
+            ? """
+              rules:
+                - name: movies
+                  condition: "Category == Movies"
+                  path: /data/media/movies
+              """
+            : string.Empty;
         await Run();
-        Assert.Empty(_fs.Links);
+        Assert.Empty(_fs.Clones);
+        Assert.Equal(JobStatus.HandedOff, (await Reload(job)).Status);
     }
 
     [Fact]
@@ -306,16 +320,18 @@ public sealed class SyncCycleServiceTests : IDisposable
         await Run();
 
         var first = await Reload(plain);
+        Assert.Equal(JobStatus.HandedOff, first.Status);
         Assert.Equal(("Import the album with beets.", (string?)null), (first.RuleInstruction, first.Instruction));
         Assert.Equal("Import the album with beets.", first.EffectiveInstruction);
         Assert.Equal("/data/media/music", FakeFileSystem.Norm(first.Destination!));
 
         var second = await Reload(asked);
+        Assert.Equal(JobStatus.HandedOff, second.Status);
         Assert.Equal("Import the album with beets.\n\nUse the original release year.", second.EffectiveInstruction);
         Assert.Equal("/data/media/music/Artist/2020 - Album", FakeFileSystem.Norm(second.Destination!));
 
-        Assert.DoesNotContain(LinkedDestinations(), d => d.StartsWith("/data/media/music", StringComparison.Ordinal));
-        Assert.Equal(2, LinkedDestinations().Count(d => d.StartsWith("/data/processing/", StringComparison.Ordinal)));
+        Assert.Empty(_fs.Links);
+        Assert.Equal(2, ClonedDestinations().Count(d => d.StartsWith("/data/processing/", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -344,10 +360,92 @@ public sealed class SyncCycleServiceTests : IDisposable
         await Run();
 
         Assert.Empty(_fs.Links);
+        Assert.Empty(_fs.Clones);
         var done = await Reload(job);
-        Assert.Equal((JobStatus.Completed, "/data/downloads", (string?)null), (done.Status, done.TargetPath, done.Destination));
+        Assert.Equal((JobStatus.HandedOff, "/data/downloads", (string?)null), (done.Status, done.TargetPath, done.Destination));
         Assert.Equal(["Book/book.epub"], done.PlacedFiles);
         Assert.Equal("Convert to FB2.", done.EffectiveInstruction);
+    }
+
+    [Fact]
+    public async Task MultiReleaseInstructionJobStagesIntoPerReleaseSubfoldersAndFiresHandedOffOnlyWhenAllReady()
+    {
+        _jobOptions.ProcessingPath = "/data/processing";
+        AddCompletedItem("m1", null, "01.flac");
+        _downloader.Items["m2"] = FakeDownloader.Item("m2", DownloadState.Downloading, downloaded: 50, size: 100);
+
+        var releases = await _jobs.CreateGroupAsync(
+        [
+            new JobRecord
+            {
+                Id = 0, Provider = DownloadProviders.QBittorrent, ItemRef = "m1", Category = "music",
+                ClientCategory = "Movies", Title = "Album 1", Instruction = "Tag with beets.",
+                Status = JobStatus.Downloading, LastProgressAt = _time.Now, CreatedAt = _time.Now, UpdatedAt = _time.Now,
+            },
+            new JobRecord
+            {
+                Id = 0, Provider = DownloadProviders.QBittorrent, ItemRef = "m2", Category = "music",
+                ClientCategory = "Movies", Title = "Album 2", Instruction = "Tag with beets.",
+                Status = JobStatus.Downloading, LastProgressAt = _time.Now, CreatedAt = _time.Now, UpdatedAt = _time.Now,
+            },
+        ], CancellationToken.None);
+
+        // Cycle 1: release 1 finishes and stages into <processing_path>/<job_id>/<r1.Id>, release 2 still downloading.
+        await Run();
+
+        Assert.Equal(JobStatus.HandedOff, (await Reload(releases[0])).Status);
+        Assert.Equal(JobStatus.Downloading, (await Reload(releases[1])).Status);
+        Assert.Equal([ $"/data/processing/{releases[0].JobId}/{releases[0].Id}/01.flac" ], ClonedDestinations());
+        Assert.DoesNotContain(_events.Changes, c => c.Job.Status == JobStatus.HandedOff);
+
+        // Cycle 2: release 2 finishes with the same filename "01.flac" — staged into its own <release_id> folder.
+        AddCompletedItem("m2", null, "01.flac");
+        await Run();
+
+        Assert.Equal(
+            [
+                $"/data/processing/{releases[0].JobId}/{releases[0].Id}/01.flac",
+                $"/data/processing/{releases[0].JobId}/{releases[1].Id}/01.flac",
+            ],
+            ClonedDestinations());
+
+        var handedOffEvent = Assert.Single(_events.Changes, c => c.Job.Status == JobStatus.HandedOff);
+        Assert.Equal($"/data/processing/{releases[0].JobId}", handedOffEvent.Job.TargetPath);
+        Assert.Equal([$"{releases[0].Id}/01.flac", $"{releases[1].Id}/01.flac"], handedOffEvent.Job.PlacedFiles);
+    }
+
+    [Fact]
+    public async Task CompletedInstructionJobIsNotReStagedAndRemovedDownloadDoesNotFailHandedOffJob()
+    {
+        _jobOptions.ProcessingPath = "/data/processing";
+        AddCompletedItem("h1", null, "Album/01.flac");
+        var job = await AddJob("h1", "Movies", subpath: null, instruction: "Tag with beets.");
+
+        await Run();
+        var handedOff = await Reload(job);
+        Assert.Equal(JobStatus.HandedOff, handedOff.Status);
+
+        // Removing the item from the downloader must NOT turn a HandedOff release into Failed.
+        _downloader.Items.Remove("h1");
+        await Run();
+        Assert.Equal(JobStatus.HandedOff, (await Reload(job)).Status);
+
+        // Once post-processing completes, re-emitting the item (e.g. after a rules reload) must NOT re-stage it.
+        var completed = handedOff with { Status = JobStatus.Completed, TargetPath = "/data/media/movies", CompletedAt = _time.Now };
+        Assert.True(await _jobs.TryUpdateAsync(completed, JobStatus.HandedOff, CancellationToken.None));
+        AddCompletedItem("h1", null, "Album/01.flac");
+        _fs.Clones.Clear();
+        _rules.Yaml =
+            """
+            rules:
+              - name: movies
+                condition: "Category == Movies"
+                path: /data/media/movies
+            """;
+
+        await Run();
+        Assert.Empty(_fs.Clones);
+        Assert.Equal(JobStatus.Completed, (await Reload(job)).Status);
     }
 
     [Fact]
@@ -589,18 +687,34 @@ public sealed class SyncCycleServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task StorageCheckReportsAProcessingPathOnAnotherMount()
+    public async Task StorageCheckAllowsCrossMountProcessingPathAndReportsInvisibleProcessingPath()
     {
         _jobOptions.ProcessingPath = "/mnt/processing";
         _fs.Directories.Add("/data/downloads");
+        _fs.Directories.Add("/mnt/processing");
         _fs.Mounts["/data"] = "10";
         _fs.Mounts["/mnt/processing"] = "12";
 
         await Run();
 
+        // Cross-mount processing_path is valid because staging uses CoW reflink with copy fallback.
+        Assert.Empty(_storage.Problems);
+
+        // When processing_path is not visible inside Convy, storage check still reports a problem.
+        _fs.Directories.Remove("/mnt/processing");
+        _rules.Yaml =
+            """
+            rules:
+              - name: movies
+                condition: "Category == Movies"
+                path: /data/media/movies
+            """;
+
+        await Run();
+
         var problem = Assert.Single(_storage.Problems);
         Assert.Contains("jobs.processing_path '/mnt/processing'", problem);
-        Assert.Contains("EXDEV", problem);
+        Assert.Contains("not visible", problem);
     }
 
     [Fact]
@@ -806,5 +920,173 @@ public sealed class SyncCycleServiceTests : IDisposable
         var done = await Reload(job);
         Assert.Equal(JobStatus.Completed, done.Status);
         Assert.Equal("color-manga", done.Rule);
+    }
+
+    [Fact]
+    public async Task GetPlacementJobsExcludesTerminalJobsAndLatestLookupIncludesThem()
+    {
+        var queued = await AddJob("h-queued", "Movies", null, JobStatus.Queued);
+        var downloading = await AddJob("h-dl", "Movies", null, JobStatus.Downloading);
+        var stalled = await AddJob("h-stalled", "Movies", null, JobStatus.Stalled);
+        var placing = await AddJob("h-placing", "Movies", null, JobStatus.Placing);
+        var completed = await AddJob("h-done", "Movies", null, JobStatus.Completed);
+        var failed = await AddJob("h-fail", "Movies", null, JobStatus.Failed);
+        _ = await AddJob("h-cancel", "Movies", null, JobStatus.Cancelled);
+
+        var placement = await _jobs.GetPlacementJobsAsync(DownloadProviders.QBittorrent, CancellationToken.None);
+        Assert.Equal(
+            [queued.Id, downloading.Id, stalled.Id, placing.Id],
+            placement.Select(j => j.Id));
+
+        var latest = await _jobs.GetLatestByItemRefsAsync(
+            DownloadProviders.QBittorrent,
+            ["h-done", "h-fail", "h-cancel", "h-missing"],
+            CancellationToken.None);
+
+        Assert.Equal(2, latest.Count);
+        Assert.Equal(completed.Id, latest["h-done"].Id);
+        Assert.Equal(failed.Id, latest["h-fail"].Id);
+        Assert.False(latest.ContainsKey("h-cancel"));
+    }
+
+    [Fact]
+    public async Task ReEmittedCompletedJobIsConfirmedWithoutMutatingOrFailing()
+    {
+        var initialTime = _time.Now;
+        var job = await _jobs.CreateAsync(new JobRecord
+        {
+            Id = 0,
+            Provider = DownloadProviders.QBittorrent,
+            ItemRef = "done-1",
+            Category = "movies",
+            ClientCategory = "Movies",
+            Title = "Already Placed",
+            Status = JobStatus.Completed,
+            Rule = "movies",
+            TargetPath = "/data/media/movies/Already",
+            PlacedFiles = ["movie.mkv"],
+            LastProgressAt = initialTime,
+            CreatedAt = initialTime,
+            UpdatedAt = initialTime,
+            CompletedAt = initialTime,
+        }, CancellationToken.None);
+
+        // Source file is gone from disk (e.g., already moved/deleted after placement).
+        // If ProcessJobAsync ran placement again it would fail or mutate the job.
+        _downloader.Items["done-1"] = FakeDownloader.Item(
+            "done-1", DownloadState.Completed, category: "Movies", files: [FakeDownloader.Done("movie.mkv")]);
+
+        _time.Now += TimeSpan.FromMinutes(10);
+        await Run();
+
+        var after = await Reload(job);
+        Assert.Equal(JobStatus.Completed, after.Status);
+        Assert.Equal(initialTime, after.UpdatedAt);
+        Assert.Equal("/data/media/movies/Already", after.TargetPath);
+        Assert.Equal(["movie.mkv"], after.PlacedFiles);
+        Assert.Equal(0, after.PlacementAttempts);
+        Assert.Empty(_events.Changes);
+        Assert.Empty(_fs.Links);
+    }
+
+    [Fact]
+    public async Task ReEmittedFailedJobAfterRestartOrRulesReloadIsNotTreatedAsManual()
+    {
+        var job = await AddJob("fail-1", "Movies", null, JobStatus.Failed);
+        AddCompletedItem("fail-1", "Movies", "movie.mkv");
+
+        await Run();
+
+        Assert.Empty(_fs.Links);
+        Assert.Equal(JobStatus.Failed, (await Reload(job)).Status);
+
+        // Rules reload clears tracker's skipped set; targeted terminal lookup must still block manual fallback.
+        _rules.Yaml = """
+            rules:
+              - name: movies-v2
+                condition: "Category == Movies"
+                path: /data/media/movies-v2
+            """;
+        await Run();
+
+        Assert.Empty(_fs.Links);
+        Assert.Equal(JobStatus.Failed, (await Reload(job)).Status);
+    }
+
+    [Fact]
+    public async Task ManualDownloadExceedingMaxPlacementAttemptsViaRetryIsMarkedSkipped()
+    {
+        // Source file missing on disk -> ProcessManualAsync returns Retry each cycle.
+        _downloader.Items["m1"] = FakeDownloader.Item(
+            "m1", DownloadState.Completed, category: "Movies", files: [FakeDownloader.Done("missing.mkv")]);
+
+        // MaxPlacementAttempts is 3.
+        await Run();
+        await Run();
+        await Run();
+
+        Assert.Empty(_fs.Links);
+
+        // Even after the source file appears on disk, item was marked skipped after 3 attempts.
+        _fs.AddFile("/data/downloads/missing.mkv");
+        await Run();
+        Assert.Empty(_fs.Links);
+
+        // Rules reload clears skipped and manual attempt counters, allowing placement to succeed.
+        _rules.Yaml = """
+            rules:
+              - name: movies-reloaded
+                condition: "Category == Movies"
+                path: /data/media/movies
+            """;
+        await Run();
+        Assert.Equal(["/data/media/movies/missing.mkv"], LinkedDestinations());
+    }
+
+    [Fact]
+    public async Task ManualDownloadExceedingMaxPlacementAttemptsViaExceptionIsMarkedSkipped()
+    {
+        var throwing = new ThrowingGetItemDownloader(
+            FakeDownloader.Item("m-err", DownloadState.Completed, category: "Movies", files: [FakeDownloader.Done("a.mkv")]));
+        var resolver = new DownloaderResolver([throwing]);
+        var cycle = new SyncCycleService(
+            resolver, _db, _rules,
+            new DownloadStateTracker(new EfDownloadStateStore(_db)),
+            new FileLinkingService(_fs, NullLogger<FileLinkingService>.Instance),
+            _webhooks, _jobs, new JobTransitions(_jobs, _events), new StaticOptions<JobOptions>(_jobOptions),
+            _fs,
+            new StorageLayoutValidator(resolver, _fs, _storage, new StaticOptions<JobOptions>(_jobOptions), _time, NullLogger<StorageLayoutValidator>.Instance),
+            _syncStatus, _time, NullLogger<SyncCycleService>.Instance);
+
+        await cycle.RunAsync(CancellationToken.None);
+        await cycle.RunAsync(CancellationToken.None);
+        await cycle.RunAsync(CancellationToken.None);
+        Assert.Equal(3, throwing.GetItemCalls);
+
+        // Fourth cycle: marked skipped after reaching MaxPlacementAttempts = 3, so no longer queried.
+        await cycle.RunAsync(CancellationToken.None);
+        Assert.Equal(3, throwing.GetItemCalls);
+    }
+
+    private sealed class ThrowingGetItemDownloader(DownloadItem item) : IDownloader
+    {
+        public int GetItemCalls { get; private set; }
+        public string Provider => item.Provider;
+        public Convy.Sources.Protocol Protocol => Convy.Sources.Protocol.Torrent;
+        public string GetItemRef(Convy.Sources.DownloadPayload payload) => item.ItemRef;
+        public Task<IReadOnlyList<DownloadItem>> GetItemsAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<DownloadItem>>([item]);
+        public Task<DownloadItem?> GetItemAsync(string itemRef, CancellationToken ct)
+        {
+            GetItemCalls++;
+            throw new IOException("transient downloader failure");
+        }
+        public Task<string> AddAsync(Convy.Sources.DownloadPayload payload, FileSelection selection, AddOptions options, CancellationToken ct) =>
+            Task.FromResult(item.ItemRef);
+        public Task CancelAsync(string itemRef, CancellationToken ct) => Task.CompletedTask;
+        public Task<string?> GetDownloadDirectoryAsync(AddOptions options, CancellationToken ct) =>
+            Task.FromResult<string?>("/data/downloads");
+        public Task<IReadOnlyList<string>> GetDownloadDirectoriesAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<string>>(["/data/downloads"]);
     }
 }

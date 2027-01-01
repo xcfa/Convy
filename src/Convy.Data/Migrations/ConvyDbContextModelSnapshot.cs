@@ -68,6 +68,10 @@ namespace Convy.Data.Migrations
 
                     b.HasKey("Provider", "InfoHash", "FilePath", "TargetPath");
 
+                    b.HasIndex("LinkedDate");
+
+                    b.HasIndex("InfoHash", "LinkedDate");
+
                     b.ToTable("FileEntries");
                 });
 
@@ -272,7 +276,7 @@ namespace Convy.Data.Migrations
                     b.Property<string>("Status")
                         .IsConcurrencyToken()
                         .IsRequired()
-                        .HasMaxLength(16)
+                        .HasMaxLength(32)
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Subpath")

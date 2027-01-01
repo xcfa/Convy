@@ -134,7 +134,7 @@ public class StorageLayoutValidatorTests
     }
 
     [Fact]
-    public async Task ChecksProcessingPathAgainstAllDownloaders()
+    public async Task ChecksProcessingPathVisibilityRegardlessOfProviderRules()
     {
         var opds = new FakeDownloader(DownloadProviders.Opds)
         {
@@ -143,7 +143,6 @@ public class StorageLayoutValidatorTests
 
         _fs.Directories.Add("/data/opds");
         _fs.Mounts["/data/opds"] = "mount-opds";
-        _fs.Mounts["/data/processing"] = "mount-other";
 
         var mappings = ConvyMappings.ParseYaml(
             """
@@ -160,6 +159,6 @@ public class StorageLayoutValidatorTests
 
         var problem = Assert.Single(_status.Problems);
         Assert.Contains("jobs.processing_path", problem);
-        Assert.Contains(DownloadProviders.Opds, problem);
+        Assert.Contains("not visible", problem);
     }
 }
