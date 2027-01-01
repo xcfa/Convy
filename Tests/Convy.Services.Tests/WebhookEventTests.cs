@@ -6,6 +6,7 @@ using Convy.Services.Media;
 using Convy.Services.Webhooks;
 using Convy.Sources;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -265,30 +266,18 @@ public class WebhookConfigSourceTests
         public IDisposable? OnChange(Action<List<WebhookConfig>, string?> listener) => null;
     }
 
-    private sealed class ReloadableMonitor : IOptionsMonitor<List<WebhookConfig>>
+    private sealed class ReloadableConfigSource : IConfigurationSource
     {
-        private Action<List<WebhookConfig>, string?>? _listener;
-        public List<WebhookConfig> CurrentValue { get; private set; }
+        public ReloadableConfigProvider Provider { get; } = new();
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => Provider;
+    }
 
-        public ReloadableMonitor(List<WebhookConfig> initial) => CurrentValue = initial;
-
-        public List<WebhookConfig> Get(string? name) => CurrentValue;
-
-        public IDisposable OnChange(Action<List<WebhookConfig>, string?> listener)
+    private sealed class ReloadableConfigProvider : ConfigurationProvider
+    {
+        public void SetData(Dictionary<string, string?> data)
         {
-            _listener += listener;
-            return new Subscription(() => _listener -= listener);
-        }
-
-        public void Reload(List<WebhookConfig> next)
-        {
-            CurrentValue = next;
-            _listener?.Invoke(next, null);
-        }
-
-        private sealed class Subscription(Action dispose) : IDisposable
-        {
-            public void Dispose() => dispose();
+            Data = new Dictionary<string, string?>(data, StringComparer.OrdinalIgnoreCase);
+            OnReload();
         }
     }
 
@@ -390,27 +379,33 @@ public class WebhookConfigSourceTests
     [Fact]
     public void HotReloadValidatesAndLogsOncePerConfigVersion()
     {
-        var monitor = new ReloadableMonitor([new WebhookConfig { Name = "hook", Url = "http://hook/" }]);
+        var configSource = new ReloadableConfigSource();
+        configSource.Provider.SetData(new Dictionary<string, string?>
+        {
+            ["Webhooks:0:Name"] = "hook",
+            ["Webhooks:0:Url"] = "http://hook/",
+        });
+        var config = new ConfigurationBuilder().Add(configSource).Build();
         var logger = new ListLogger<WebhookConfigSource>();
-        using var source = new WebhookConfigSource(monitor, logger);
+
+        using var source = new WebhookConfigSource(
+            () => config.GetSection("Webhooks").Get<List<WebhookConfig>>() ?? [],
+            logger,
+            config);
 
         Assert.Empty(logger.Entries);
         Assert.Single(source.Current);
 
         // Hot-reload introduces an invalid header -> validated and logged immediately on reload.
-        monitor.Reload(
-        [
-            new WebhookConfig
-            {
-                Name = "hook",
-                Url = "http://hook/",
-                Headers =
-                [
-                    new WebhookHeader { Name = "Content-Length", Value = "123-secret" },
-                    new WebhookHeader { Name = "Authorization", Value = "Bearer valid-token" },
-                ],
-            },
-        ]);
+        configSource.Provider.SetData(new Dictionary<string, string?>
+        {
+            ["Webhooks:0:Name"] = "hook",
+            ["Webhooks:0:Url"] = "http://hook/",
+            ["Webhooks:0:Headers:0:Name"] = "Content-Length",
+            ["Webhooks:0:Headers:0:Value"] = "123-secret",
+            ["Webhooks:0:Headers:1:Name"] = "Authorization",
+            ["Webhooks:0:Headers:1:Value"] = "Bearer valid-token",
+        });
 
         Assert.Single(logger.Entries);
         Assert.DoesNotContain("123-secret", logger.Entries[0].Message);
@@ -422,21 +417,81 @@ public class WebhookConfigSourceTests
         Assert.Equal("Authorization", Assert.Single(Assert.Single(afterReload).Headers!).Name);
 
         // Reload to valid clears deduplication; a subsequent bad reload logs again.
-        monitor.Reload([new WebhookConfig { Name = "hook", Url = "http://hook/" }]);
+        configSource.Provider.SetData(new Dictionary<string, string?>
+        {
+            ["Webhooks:0:Name"] = "hook",
+            ["Webhooks:0:Url"] = "http://hook/",
+        });
         Assert.Single(logger.Entries);
 
-        monitor.Reload(
-        [
-            new WebhookConfig
-            {
-                Name = "hook",
-                Url = "http://hook/",
-                Headers = [new WebhookHeader { Name = "Content-Length", Value = "456-secret" }],
-            },
-        ]);
+        configSource.Provider.SetData(new Dictionary<string, string?>
+        {
+            ["Webhooks:0:Name"] = "hook",
+            ["Webhooks:0:Url"] = "http://hook/",
+            ["Webhooks:0:Headers:0:Name"] = "Content-Length",
+            ["Webhooks:0:Headers:0:Value"] = "456-secret",
+        });
 
         Assert.Equal(2, logger.Entries.Count);
         Assert.Null(Assert.Single(source.Current).Headers);
+    }
+
+    [Fact]
+    public void UnbindableReloadDoesNotThrowAndKeepsLastGoodConfig()
+    {
+        var configSource = new ReloadableConfigSource();
+        configSource.Provider.SetData(new Dictionary<string, string?>
+        {
+            ["Webhooks:0:Name"] = "good",
+            ["Webhooks:0:Url"] = "http://good.example/hook",
+        });
+        var config = new ConfigurationBuilder().Add(configSource).Build();
+        var logger = new ListLogger<WebhookConfigSource>();
+
+        using var source = new WebhookConfigSource(
+            () =>
+            {
+                // Verify real ConfigurationBinder enum binding failure is caught on reload.
+                var paramSection = config.GetSection("Webhooks:0:Params:0");
+                if (paramSection.Exists())
+                {
+                    _ = paramSection.Get<WebhookParam>();
+                }
+
+                return config.GetSection("Webhooks").Get<List<WebhookConfig>>() ?? [];
+            },
+            logger,
+            config);
+
+        Assert.Equal("http://good.example/hook", Assert.Single(source.Current).Url);
+        Assert.Empty(logger.Entries);
+
+        // Reload with an un-bindable enum value ("header" is not a valid WebhookParamPlace):
+        // must NOT throw from the reload callback, must log once, and must keep the last good config.
+        configSource.Provider.SetData(new Dictionary<string, string?>
+        {
+            ["Webhooks:0:Name"] = "broken",
+            ["Webhooks:0:Url"] = "http://broken.example/hook",
+            ["Webhooks:0:Params:0:Place"] = "header",
+            ["Webhooks:0:Params:0:Name"] = "x",
+            ["Webhooks:0:Params:0:Value"] = "hash",
+        });
+
+        Assert.Single(logger.Entries);
+        Assert.Equal(LogLevel.Error, logger.Entries[0].Level);
+        Assert.Equal("http://good.example/hook", Assert.Single(source.Current).Url);
+        // Repeated reads while broken do not duplicate error logs.
+        _ = source.Current;
+        Assert.Single(logger.Entries);
+
+        // Fixing the config on the next reload recovers cleanly.
+        configSource.Provider.SetData(new Dictionary<string, string?>
+        {
+            ["Webhooks:0:Name"] = "recovered",
+            ["Webhooks:0:Url"] = "http://recovered.example/hook",
+        });
+
+        Assert.Equal("http://recovered.example/hook", Assert.Single(source.Current).Url);
     }
 
     [Fact]

@@ -8,7 +8,9 @@ using Convy.Services.Webhooks;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace Convy.Services.Tests;
 
@@ -708,6 +710,88 @@ public class WebhookOutboxTests
     }
 
     [Fact]
+    public async Task TransientStateUpdateFailureRetriesWithoutStrandingDeliveringRow()
+    {
+        using var db = new OutboxTestDb();
+        var time = new FakeTime();
+        var innerStore = new EfWebhookOutboxStore(db, time);
+        var flakyStore = new FailFirstMarkDeliveredStore(innerStore, failuresRemaining: 2);
+        var catalog = new WebhookCatalog(
+            new WebhookConfigSource(
+                new StaticOptions<List<WebhookConfig>>([new WebhookConfig { Name = "ops", Url = "http://ops.example/hook", Events = [WebhookEvents.SourceError] }]),
+                NullLogger<WebhookConfigSource>.Instance),
+            new EfWebhookStore(db, time),
+            NullLogger<WebhookCatalog>.Instance);
+        var handler = new RecordingHttpHandler();
+        var dispatcher = new WebhookEventDispatcher(
+            catalog,
+            flakyStore,
+            new WebhookSender(new HttpClient(handler), NullLogger<WebhookSender>.Instance),
+            new StaticOptions<WebhookDeliveryOptions>(new WebhookDeliveryOptions { PollIntervalSeconds = 1 }),
+            time,
+            NullLogger<WebhookEventDispatcher>.Instance);
+
+        await dispatcher.EnqueueAsync(new WebhookEvent(WebhookEvents.SourceError, null, new Dictionary<string, object?> { ["seq"] = 1 }), CancellationToken.None);
+        await dispatcher.EnqueueAsync(new WebhookEvent(WebhookEvents.SourceError, null, new Dictionary<string, object?> { ["seq"] = 2 }), CancellationToken.None);
+
+        using var stop = new CancellationTokenSource();
+        var run = dispatcher.RunAsync(stop.Token);
+
+        await WaitUntilAsync(async () =>
+        {
+            await using var ctx = db.CreateDbContext();
+            return await ctx.WebhookOutbox.CountAsync(e => e.Status == WebhookOutboxStatus.Delivered) == 2;
+        });
+
+        await stop.CancelAsync();
+        await run;
+
+        // First row was delivered via HTTP only once (state update retried, not HTTP), and second row also delivered.
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(0, flakyStore.FailuresRemaining);
+    }
+
+    private sealed class FailFirstMarkDeliveredStore(IWebhookOutboxStore inner, int failuresRemaining) : IWebhookOutboxStore
+    {
+        public int FailuresRemaining { get; private set; } = failuresRemaining;
+
+        public Task EnqueueAsync(IReadOnlyList<NewWebhookOutboxItem> items, CancellationToken cancellationToken) =>
+            inner.EnqueueAsync(items, cancellationToken);
+
+        public Task<int> RecoverInFlightAsync(CancellationToken cancellationToken) =>
+            inner.RecoverInFlightAsync(cancellationToken);
+
+        public Task<IReadOnlyList<string>> GetPendingWebhookIdsAsync(CancellationToken cancellationToken) =>
+            inner.GetPendingWebhookIdsAsync(cancellationToken);
+
+        public Task<OutboxClaimResult> TryClaimNextAsync(string webhookId, CancellationToken cancellationToken) =>
+            inner.TryClaimNextAsync(webhookId, cancellationToken);
+
+        public Task MarkDeliveredAsync(int id, DateTimeOffset expiresAt, CancellationToken cancellationToken)
+        {
+            if (FailuresRemaining > 0)
+            {
+                FailuresRemaining--;
+                throw new InvalidOperationException("Simulated transient SQLITE_BUSY");
+            }
+
+            return inner.MarkDeliveredAsync(id, expiresAt, cancellationToken);
+        }
+
+        public Task MarkRetryAsync(int id, long nextAttemptAtUnixSeconds, string? lastError, CancellationToken cancellationToken) =>
+            inner.MarkRetryAsync(id, nextAttemptAtUnixSeconds, lastError, cancellationToken);
+
+        public Task MarkFailedAsync(int id, string? lastError, DateTimeOffset expiresAt, CancellationToken cancellationToken) =>
+            inner.MarkFailedAsync(id, lastError, expiresAt, cancellationToken);
+
+        public Task MarkCancelledAsync(int id, string? reason, DateTimeOffset expiresAt, CancellationToken cancellationToken) =>
+            inner.MarkCancelledAsync(id, reason, expiresAt, cancellationToken);
+
+        public Task<int> PurgeExpiredAsync(CancellationToken cancellationToken) =>
+            inner.PurgeExpiredAsync(cancellationToken);
+    }
+
+    [Fact]
     public void WebhookDeliveryOptionsBindsFromConfigurationAndIsListedInAboutService()
     {
         var config = new ConfigurationBuilder()
@@ -721,28 +805,14 @@ public class WebhookOutboxTests
             })
             .Build();
 
-        // Section name matches YAML camelCase key `webhookDelivery:` case-insensitively.
-        var section = config.GetSection(WebhookDeliveryOptions.SectionName);
-        Assert.True(section.Exists());
+        var services = new ServiceCollection();
+        services
+            .AddOptions<WebhookDeliveryOptions>()
+            .Bind(config.GetSection(WebhookDeliveryOptions.SectionName));
 
-        // Bind via [ConfigurationKeyName] metadata to verify every snake_case YAML key matches the option property.
-        var bound = new WebhookDeliveryOptions();
-        var boundKeys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var prop in typeof(WebhookDeliveryOptions).GetProperties().Where(p => p.CanWrite))
-        {
-            var keyAttr = prop.GetCustomAttributes(typeof(ConfigurationKeyNameAttribute), inherit: false)
-                .OfType<ConfigurationKeyNameAttribute>()
-                .SingleOrDefault();
-            Assert.NotNull(keyAttr);
-            var raw = section[keyAttr!.Name];
-            Assert.NotNull(raw);
-            prop.SetValue(bound, int.Parse(raw!));
-            boundKeys.Add(keyAttr.Name);
-        }
+        using var sp = services.BuildServiceProvider();
+        var bound = sp.GetRequiredService<IOptionsMonitor<WebhookDeliveryOptions>>().CurrentValue;
 
-        Assert.Equal(
-            ["first_retry_delay_sec", "max_retries", "max_retry_delay_sec", "poll_interval_sec", "retention_days"],
-            boundKeys.Order());
         Assert.Equal(8, bound.EffectiveMaxRetries);
         Assert.Equal(3, bound.EffectiveFirstRetryDelaySeconds);
         Assert.Equal(TimeSpan.FromSeconds(3), bound.FirstRetryDelay);

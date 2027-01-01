@@ -76,6 +76,7 @@ public sealed class WebhookDeliveryOptions
 public sealed class WebhookEventDispatcher : IWebhookEventQueue, IWebhookOutboxSignal
 {
     private static readonly TimeSpan PurgeInterval = TimeSpan.FromHours(1);
+    private static readonly int[] StateTransitionRetryDelaysMs = [100, 250, 500];
 
     private readonly WebhookCatalog _catalog;
     private readonly IWebhookOutboxStore _outbox;
@@ -117,15 +118,20 @@ public sealed class WebhookEventDispatcher : IWebhookEventQueue, IWebhookOutboxS
         if (!task.IsCompleted)
         {
             var id = Interlocked.Increment(ref _enqueueSeq);
-            _pendingEnqueues[id] = TrackPendingEnqueueAsync(id, task);
+            _pendingEnqueues[id] = task;
+            _ = RemovePendingEnqueueWhenDoneAsync(id, task);
         }
     }
 
-    private async Task TrackPendingEnqueueAsync(long id, Task task)
+    private async Task RemovePendingEnqueueWhenDoneAsync(long id, Task task)
     {
         try
         {
             await task.ConfigureAwait(false);
+        }
+        catch
+        {
+            // EnqueueAsync already logs and swallows exceptions; avoid unobserved faults.
         }
         finally
         {
@@ -360,7 +366,7 @@ public sealed class WebhookEventDispatcher : IWebhookEventQueue, IWebhookOutboxS
 
                 if (claim.Entry is { } entry)
                 {
-                    await ProcessClaimedEntryAsync(entry, cancellationToken).ConfigureAwait(false);
+                    await ProcessClaimedEntryAsync(entry, state, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
 
@@ -421,7 +427,7 @@ public sealed class WebhookEventDispatcher : IWebhookEventQueue, IWebhookOutboxS
         }
     }
 
-    private async Task ProcessClaimedEntryAsync(WebhookOutboxEntry entry, CancellationToken cancellationToken)
+    private async Task ProcessClaimedEntryAsync(WebhookOutboxEntry entry, WorkerState state, CancellationToken cancellationToken)
     {
         var options = _options.CurrentValue;
         var target = _catalog.FindActive(entry.WebhookId);
@@ -432,7 +438,12 @@ public sealed class WebhookEventDispatcher : IWebhookEventQueue, IWebhookOutboxS
                 entry.Id, entry.EventName, entry.WebhookId);
 
             var expiresAt = _timeProvider.GetUtcNow().Add(options.Retention);
-            await _outbox.MarkCancelledAsync(entry.Id, "Webhook was disabled or removed.", expiresAt, CancellationToken.None)
+            await PersistStateTransitionAsync(
+                    entry.Id,
+                    WebhookOutboxStatus.Cancelled,
+                    ct => _outbox.MarkCancelledAsync(entry.Id, "Webhook was disabled or removed.", expiresAt, ct),
+                    state,
+                    cancellationToken)
                 .ConfigureAwait(false);
             return;
         }
@@ -446,7 +457,12 @@ public sealed class WebhookEventDispatcher : IWebhookEventQueue, IWebhookOutboxS
         {
             _logger.LogError(ex, "Outbox entry {Id} has malformed query JSON; marking failed.", entry.Id);
             var expiresAt = _timeProvider.GetUtcNow().Add(options.Retention);
-            await _outbox.MarkFailedAsync(entry.Id, $"Malformed query JSON: {ex.Message}", expiresAt, CancellationToken.None)
+            await PersistStateTransitionAsync(
+                    entry.Id,
+                    WebhookOutboxStatus.Failed,
+                    ct => _outbox.MarkFailedAsync(entry.Id, $"Malformed query JSON: {ex.Message}", expiresAt, ct),
+                    state,
+                    cancellationToken)
                 .ConfigureAwait(false);
             return;
         }
@@ -461,7 +477,13 @@ public sealed class WebhookEventDispatcher : IWebhookEventQueue, IWebhookOutboxS
 
         if (delivery.Success)
         {
-            await _outbox.MarkDeliveredAsync(entry.Id, now.Add(options.Retention), CancellationToken.None)
+            var expiresAt = now.Add(options.Retention);
+            await PersistStateTransitionAsync(
+                    entry.Id,
+                    WebhookOutboxStatus.Delivered,
+                    ct => _outbox.MarkDeliveredAsync(entry.Id, expiresAt, ct),
+                    state,
+                    cancellationToken)
                 .ConfigureAwait(false);
             return;
         }
@@ -472,15 +494,65 @@ public sealed class WebhookEventDispatcher : IWebhookEventQueue, IWebhookOutboxS
             _logger.LogError(
                 "Webhook '{Name}' did not accept a {Event} event after {Attempts} attempt(s); giving up.",
                 target.Config.Name ?? target.Config.Url, entry.EventName, entry.AttemptCount + 1);
-            await _outbox.MarkFailedAsync(entry.Id, error, now.Add(options.Retention), CancellationToken.None)
+            var expiresAt = now.Add(options.Retention);
+            await PersistStateTransitionAsync(
+                    entry.Id,
+                    WebhookOutboxStatus.Failed,
+                    ct => _outbox.MarkFailedAsync(entry.Id, error, expiresAt, ct),
+                    state,
+                    cancellationToken)
                 .ConfigureAwait(false);
             return;
         }
 
         var delay = ComputeRetryDelay(entry.AttemptCount, options);
         var nextAttemptAt = now.Add(delay).ToUnixTimeSeconds();
-        await _outbox.MarkRetryAsync(entry.Id, nextAttemptAt, error, CancellationToken.None)
+        await PersistStateTransitionAsync(
+                entry.Id,
+                WebhookOutboxStatus.Pending,
+                ct => _outbox.MarkRetryAsync(entry.Id, nextAttemptAt, error, ct),
+                state,
+                cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    private async Task PersistStateTransitionAsync(
+        int entryId,
+        string transition,
+        Func<CancellationToken, Task> persist,
+        WorkerState state,
+        CancellationToken cancellationToken)
+    {
+        var attempt = 0;
+
+        while (true)
+        {
+            try
+            {
+                await persist(CancellationToken.None).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(
+                    ex,
+                    "Could not persist outbox transition '{Transition}' for entry {Id} (attempt {Attempt}); retrying.",
+                    transition, entryId, attempt + 1);
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    // Host is shutting down; row stays in delivering for startup recovery.
+                    return;
+                }
+
+                var delay = attempt < StateTransitionRetryDelaysMs.Length
+                    ? TimeSpan.FromMilliseconds(StateTransitionRetryDelaysMs[attempt])
+                    : _options.CurrentValue.PollInterval;
+                attempt++;
+
+                await WaitWithSignalAsync(state.Signal, delay, cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     private async Task<bool> RecoverInFlightSafeAsync(CancellationToken cancellationToken)

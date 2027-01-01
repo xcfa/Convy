@@ -204,13 +204,19 @@ public class Program
 
 		// Webhooks: linked batches, job status changes, and source errors are persisted to the
 		// SQLite outbox and delivered by isolated per-webhook workers with retries. The configuration
-		// is read on every enqueue/delivery, so edits to configuration.yml apply without a restart.
-		builder.Services.Configure<List<WebhookConfig>>(builder.Configuration.GetSection("Webhooks"));
+		// is reloaded on file changes without a restart, keeping the previous good config on errors.
 		builder.Services
 			.AddOptions<WebhookDeliveryOptions>()
 			.Bind(builder.Configuration.GetSection(WebhookDeliveryOptions.SectionName));
 		// Webhooks created in the web UI live in the database and are used alongside these.
-		builder.Services.AddSingleton<WebhookConfigSource>();
+		builder.Services.AddSingleton(sp =>
+		{
+			var configuration = sp.GetRequiredService<IConfiguration>();
+			return new WebhookConfigSource(
+				() => configuration.GetSection("Webhooks").Get<List<WebhookConfig>>() ?? [],
+				sp.GetRequiredService<ILogger<WebhookConfigSource>>(),
+				configuration);
+		});
 		builder.Services.AddSingleton<IWebhookStore, EfWebhookStore>();
 		builder.Services.AddSingleton<IWebhookOutboxStore, EfWebhookOutboxStore>();
 		builder.Services.AddSingleton<WebhookCatalog>();

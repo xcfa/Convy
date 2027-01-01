@@ -1,5 +1,7 @@
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 
 namespace Convy.Services.Webhooks;
 
@@ -11,36 +13,76 @@ namespace Convy.Services.Webhooks;
 /// </summary>
 public sealed class WebhookConfigSource : IDisposable
 {
-    private readonly IOptionsMonitor<List<WebhookConfig>> _monitor;
+    private readonly Func<List<WebhookConfig>> _loader;
     private readonly ILogger<WebhookConfigSource> _logger;
+    private readonly bool _usesReloadToken;
     private readonly IDisposable? _changeRegistration;
     private readonly object _gate = new();
 
+    private long _configVersion;
+    private long _loadedVersion = -1;
     private List<WebhookConfig>? _lastRaw;
     private IReadOnlyList<WebhookConfig> _lastGood = [];
     private string? _lastError;
     private string? _lastHeaderProblemsKey;
 
     public WebhookConfigSource(IOptionsMonitor<List<WebhookConfig>> monitor, ILogger<WebhookConfigSource> logger)
+        : this(() => monitor.CurrentValue ?? [], logger, configuration: null)
     {
-        _monitor = monitor;
+    }
+
+    /// <summary>
+    /// Creates a config source backed by <paramref name="loader"/> and optionally observing
+    /// <paramref name="configuration"/> reload tokens. Binding always runs inside <see cref="Current"/>'s
+    /// exception guard (never inside <c>OptionsMonitor.InvokeChanged</c>), so an un-bindable reload
+    /// logs once and keeps the previous good configuration without throwing out of the reload callback.
+    /// </summary>
+    public WebhookConfigSource(
+        Func<List<WebhookConfig>> loader,
+        ILogger<WebhookConfigSource> logger,
+        IConfiguration? configuration = null)
+    {
+        _loader = loader;
         _logger = logger;
-        _changeRegistration = _monitor.OnChange(OnOptionsChanged);
+
+        if (configuration is not null)
+        {
+            _usesReloadToken = true;
+            _changeRegistration = ChangeToken.OnChange(configuration.GetReloadToken, RefreshOnReload);
+            _ = Current;
+        }
     }
 
     public IReadOnlyList<WebhookConfig> Current
     {
         get
         {
+            var version = Volatile.Read(ref _configVersion);
+            if (_usesReloadToken)
+            {
+                lock (_gate)
+                {
+                    if (_loadedVersion == version)
+                    {
+                        return _lastGood;
+                    }
+                }
+            }
+
             try
             {
-                var current = _monitor.CurrentValue ?? [];
-                return Apply(current);
+                var current = _loader() ?? [];
+                return Apply(current, version);
             }
             catch (Exception ex)
             {
                 lock (_gate)
                 {
+                    if (_usesReloadToken && version > _loadedVersion)
+                    {
+                        _loadedVersion = version;
+                    }
+
                     if (_lastError != ex.Message)
                     {
                         _lastError = ex.Message;
@@ -55,30 +97,17 @@ public sealed class WebhookConfigSource : IDisposable
 
     public void Dispose() => _changeRegistration?.Dispose();
 
-    private void OnOptionsChanged(List<WebhookConfig>? updated, string? _)
+    private void RefreshOnReload()
     {
-        try
-        {
-            Apply(updated ?? []);
-        }
-        catch (Exception ex)
-        {
-            lock (_gate)
-            {
-                if (_lastError != ex.Message)
-                {
-                    _lastError = ex.Message;
-                    _logger.LogError(ex, "The webhooks configuration is invalid; the previous one stays in effect.");
-                }
-            }
-        }
+        Interlocked.Increment(ref _configVersion);
+        _ = Current;
     }
 
-    private IReadOnlyList<WebhookConfig> Apply(List<WebhookConfig> raw)
+    private IReadOnlyList<WebhookConfig> Apply(List<WebhookConfig> raw, long version)
     {
         lock (_gate)
         {
-            if (ReferenceEquals(raw, _lastRaw))
+            if (!_usesReloadToken && ReferenceEquals(raw, _lastRaw))
             {
                 _lastError = null;
                 return _lastGood;
@@ -101,6 +130,11 @@ public sealed class WebhookConfigSource : IDisposable
                         _logger.LogError("Webhook '{Name}': invalid header ignored. {Problem}", webhookLabel, problem);
                     }
                 }
+            }
+
+            if (_usesReloadToken && version > _loadedVersion)
+            {
+                _loadedVersion = version;
             }
 
             _lastRaw = raw;
