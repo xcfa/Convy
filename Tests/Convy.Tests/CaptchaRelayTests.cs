@@ -235,6 +235,113 @@ public sealed class CaptchaRelayTests : IAsyncLifetime
         Assert.True(outer.Disposed);
     }
 
+    [Fact]
+    public async Task PassthroughStreamsLargeBinaryAndTextFramesWithoutSizeCap()
+    {
+        _options.Url = _serviceUrl.AbsoluteUri;
+
+        using var solver = await Convy.CreateWebSocketClient().ConnectAsync(new Uri(Convy.BaseAddress, "/api/captcha/solvers/connect"), CancellationToken.None);
+        Assert.Equal("""{"type":"ready"}""", await ReceiveTextAsync(solver));
+
+        // Binary payload larger than CaptchaWindowRelay's 16 KB limit must stream through untouched.
+        var binary = new byte[32 * 1024];
+        for (var i = 0; i < binary.Length; i++)
+        {
+            binary[i] = (byte)(i % 251);
+        }
+
+        await solver.SendAsync(binary, WebSocketMessageType.Binary, true, CancellationToken.None);
+        var (binaryType, binaryEcho) = await ReceiveFullMessageAsync(solver);
+        Assert.Equal(WebSocketMessageType.Binary, binaryType);
+        Assert.Equal(binary, binaryEcho);
+
+        // Text payload larger than 16 KB must also pass through unfiltered.
+        var largeText = new string('a', 24 * 1024);
+        await solver.SendAsync(Encoding.UTF8.GetBytes(largeText), WebSocketMessageType.Text, true, CancellationToken.None);
+        var (textType, textEcho) = await ReceiveFullMessageAsync(solver);
+        Assert.Equal(WebSocketMessageType.Text, textType);
+        Assert.Equal(largeText, Encoding.UTF8.GetString(textEcho));
+
+        await solver.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+        var closed = await solver.ReceiveAsync(new byte[16], CancellationToken.None);
+        Assert.Equal((WebSocketCloseStatus)4000, closed.CloseStatus);
+    }
+
+    [Fact]
+    public async Task UpstreamFaultClosesClientWithEndpointUnavailable()
+    {
+        var faulted = new FaultingWebSocket();
+        var appBuilder = WebApplication.CreateBuilder();
+        appBuilder.WebHost.UseTestServer();
+        appBuilder.Services.AddSingleton<IOptionsMonitor<CaptchaOptions>>(new Options(new CaptchaOptions { Url = _serviceUrl.AbsoluteUri, Key = "convy-key" }));
+        appBuilder.Services.AddSingleton(sp => new CaptchaRelay(sp.GetRequiredService<IOptionsMonitor<CaptchaOptions>>())
+        {
+            ConnectWebSocket = (_, _, _) => Task.FromResult<WebSocket>(faulted),
+        });
+
+        await using var app = appBuilder.Build();
+        app.UseWebSockets();
+        CaptchaRelay.Map(app);
+        await app.StartAsync();
+
+        var server = app.GetTestServer();
+        using var client = await server.CreateWebSocketClient().ConnectAsync(
+            new Uri(server.BaseAddress, "/api/captcha/solvers/connect"), CancellationToken.None);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var closed = await client.ReceiveAsync(new byte[16], timeout.Token);
+        Assert.Equal(WebSocketMessageType.Close, closed.MessageType);
+        Assert.Equal(WebSocketCloseStatus.EndpointUnavailable, closed.CloseStatus);
+    }
+
+    private static async Task<(WebSocketMessageType Type, byte[] Payload)> ReceiveFullMessageAsync(WebSocket socket)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var ms = new MemoryStream();
+        var buffer = new byte[4096];
+        WebSocketReceiveResult result;
+        do
+        {
+            result = await socket.ReceiveAsync(buffer, timeout.Token);
+            ms.Write(buffer, 0, result.Count);
+        }
+        while (!result.EndOfMessage);
+
+        return (result.MessageType, ms.ToArray());
+    }
+
+    private sealed class FaultingWebSocket : WebSocket
+    {
+        private WebSocketState _state = WebSocketState.Open;
+
+        public override WebSocketCloseStatus? CloseStatus => null;
+        public override string? CloseStatusDescription => null;
+        public override WebSocketState State => _state;
+        public override string? SubProtocol => null;
+
+        public override void Abort() => _state = WebSocketState.Aborted;
+
+        public override Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            _state = WebSocketState.Closed;
+            return Task.CompletedTask;
+        }
+
+        public override Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            _state = WebSocketState.CloseSent;
+            return Task.CompletedTask;
+        }
+
+        public override void Dispose() => _state = WebSocketState.Closed;
+
+        public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken) =>
+            Task.FromException<WebSocketReceiveResult>(new WebSocketException("upstream reset"));
+
+        public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+    }
+
     private sealed class ClosingOnceWebSocket : WebSocket
     {
         private WebSocketState _state = WebSocketState.Open;

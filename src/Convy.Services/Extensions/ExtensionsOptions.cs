@@ -30,7 +30,7 @@ public sealed class ExtensionsOptions
     [ConfigurationKeyName("ui_indexes")]
     public List<ExtensionIndexOptions> UiIndexes { get; set; } = [];
 
-    /// <summary>Per source, by its manifest id: settings, proxy, on/off. Hot-reloaded (the proxy needs a restart).</summary>
+    /// <summary>Per source, by its manifest id: settings, proxy, on/off. Hot-reloaded; unused proxy transports are evicted and disposed on change or unload.</summary>
     [ConfigurationKeyName("settings")]
     public Dictionary<string, ExtensionEntryOptions> Settings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 

@@ -6,6 +6,7 @@ using Convy.Services.Extensions;
 using Convy.Services.External;
 using Convy.Sources;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace Convy.Services.Tests;
 
@@ -274,6 +275,244 @@ public class ExtensionHostTests
 
         Assert.Empty(host.Extensions);
         Assert.Empty(host.Problems);
+    }
+
+    [Fact]
+    public async Task ChangingClearingOrDisablingProxyEvictsAndDisposesUnusedTransports()
+    {
+        var folder = Directory.CreateTempSubdirectory("convy-extensions-").FullName;
+        File.Copy(Extensions.TestExtensionPath, Path.Combine(folder, "Convy.Tests.TestExtension.dll"));
+
+        var initial = new ExtensionsOptions { Path = folder };
+        initial.Settings["test-gallery"] = new ExtensionEntryOptions
+        {
+            Proxy = " http://proxy-a:8080 ",
+            Values = { ["token"] = "secret" },
+        };
+        // Settings for a non-loaded source must not keep its proxy transport alive.
+        initial.Settings["unloaded-source"] = new ExtensionEntryOptions { Proxy = "http://proxy-a:8080" };
+
+        var monitor = new MutableOptionsMonitor<ExtensionsOptions>(initial);
+        var created = new List<TrackingSiteHandler>();
+        using var host = new ExtensionHost(
+            monitor, new StaticOptions<CaptchaOptions>(new CaptchaOptions()), new FakeTime(), NullLoggerFactory.Instance,
+            proxy =>
+            {
+                var handler = new TrackingSiteHandler(proxy);
+                handler.Json("https://gallery.test/api/g/g1", """{ "title": "One" }""");
+                created.Add(handler);
+                return handler;
+            },
+            new FakeCaptchaService());
+
+        host.LoadAll();
+        var source = await Extensions.GallerySource(host);
+
+        await source.ResolveUrlAsync(new Uri("https://gallery.test/g/g1"), CancellationToken.None);
+        await source.ResolveUrlAsync(new Uri("https://gallery.test/g/g1"), CancellationToken.None);
+        var proxyA = Assert.Single(created);
+        Assert.Equal("http://proxy-a:8080", proxyA.Proxy);
+        Assert.False(proxyA.Disposed);
+
+        // Changing proxy evicts and disposes the old transport immediately (even though unloaded-source still mentions it).
+        var changedToB = new ExtensionsOptions { Path = folder };
+        changedToB.Settings["test-gallery"] = new ExtensionEntryOptions { Proxy = "http://proxy-b:8080", Values = { ["token"] = "secret" } };
+        changedToB.Settings["unloaded-source"] = new ExtensionEntryOptions { Proxy = "http://proxy-a:8080" };
+        monitor.Update(changedToB);
+        Assert.True(proxyA.Disposed);
+
+        await source.ResolveUrlAsync(new Uri("https://gallery.test/g/g1"), CancellationToken.None);
+        Assert.Equal(2, created.Count);
+        var proxyB = created[1];
+        Assert.Equal("http://proxy-b:8080", proxyB.Proxy);
+        Assert.False(proxyB.Disposed);
+
+        // Unrelated option update keeping the same proxy leaves the active transport cached and open.
+        var sameProxy = new ExtensionsOptions { Path = folder };
+        sameProxy.Settings["test-gallery"] = new ExtensionEntryOptions { Proxy = "http://proxy-b:8080", Values = { ["token"] = "secret-2" } };
+        monitor.Update(sameProxy);
+        Assert.False(proxyB.Disposed);
+        await source.ResolveUrlAsync(new Uri("https://gallery.test/g/g1"), CancellationToken.None);
+        Assert.Equal(2, created.Count);
+
+        // Clearing proxy evicts proxyB and creates a direct (null-proxy) transport on next request.
+        var cleared = new ExtensionsOptions { Path = folder };
+        cleared.Settings["test-gallery"] = new ExtensionEntryOptions { Proxy = null, Values = { ["token"] = "secret" } };
+        monitor.Update(cleared);
+        Assert.True(proxyB.Disposed);
+
+        await source.ResolveUrlAsync(new Uri("https://gallery.test/g/g1"), CancellationToken.None);
+        Assert.Equal(3, created.Count);
+        var direct = created[2];
+        Assert.Null(direct.Proxy);
+        Assert.False(direct.Disposed);
+
+        // Disabling the loaded unit evicts even the direct transport.
+        var disabled = new ExtensionsOptions { Path = folder };
+        disabled.Settings["test-gallery"] = new ExtensionEntryOptions { Enabled = false, Values = { ["token"] = "secret" } };
+        monitor.Update(disabled);
+        Assert.True(direct.Disposed);
+    }
+
+    [Fact]
+    public async Task UnloadEvictsUnusedTransportRaisesEventsOutsideLockAndPostDisposeChangeIsSafe()
+    {
+        var folder = Directory.CreateTempSubdirectory("convy-extensions-").FullName;
+        File.Copy(Extensions.TestExtensionPath, Path.Combine(folder, "Convy.Tests.TestExtension.dll"));
+        File.Copy(Extensions.ContentExtensionPath, Path.Combine(folder, "Convy.Tests.ContentExtension.dll"));
+
+        var options = new ExtensionsOptions { Path = folder };
+        options.Settings["test-gallery"] = new ExtensionEntryOptions { Proxy = "http://proxy-gallery:8080", Values = { ["token"] = "secret" } };
+        options.Settings["test-books"] = new ExtensionEntryOptions { Proxy = "http://proxy-books:8080", Values = { ["token"] = "secret" } };
+        options.Settings["test-indexers"] = new ExtensionEntryOptions { Proxy = "http://proxy-books:8080", Values = { ["url"] = "http://indexers.test", ["key"] = "k" } };
+        options.Settings["test-peers"] = new ExtensionEntryOptions { Proxy = "http://proxy-books:8080", Values = { ["url"] = "http://peers.test" } };
+
+        var monitor = new MutableOptionsMonitor<ExtensionsOptions>(options);
+        var created = new List<TrackingSiteHandler>();
+        var host = new ExtensionHost(
+            monitor, new StaticOptions<CaptchaOptions>(new CaptchaOptions()), new FakeTime(), NullLoggerFactory.Instance,
+            proxy =>
+            {
+                var handler = new TrackingSiteHandler(proxy);
+                handler.Json("https://gallery.test/api/g/g1", """{ "title": "One" }""");
+                handler.Json("http://indexers.test/api/indexers", """[ { "id": 1, "name": "Tracker one" } ]""");
+                created.Add(handler);
+                return handler;
+            },
+            new FakeCaptchaService());
+
+        var changedCount = 0;
+        var domainsSeenInChanged = new List<string[]>();
+        var unloadedEvents = new List<ExtensionUnloaded>();
+        host.Changed += () =>
+        {
+            changedCount++;
+            // Reading Domains and Extensions inside the handler verifies the event fires outside lock (_loaded).
+            domainsSeenInChanged.Add(host.Domains.Order(StringComparer.Ordinal).ToArray());
+            _ = host.Extensions.Count;
+        };
+        host.Unloaded += u => unloadedEvents.Add(u);
+
+        host.LoadAll();
+        Assert.Equal(2, changedCount);
+        Assert.Contains(domainsSeenInChanged, d => d.SequenceEqual(["gallery.test"]));
+
+        var gallery = Assert.IsType<ExtensionSource>((await host.GetSourcesAsync(CancellationToken.None)).Single(s => s.Id == "test-gallery"));
+        await gallery.ResolveUrlAsync(new Uri("https://gallery.test/g/g1"), CancellationToken.None);
+        var indexersProvider = Assert.Single(host.Providers, p => p.Name == "test-indexers");
+        await indexersProvider.GetSourcesAsync(CancellationToken.None);
+
+        var galleryHandler = created.Single(h => h.Proxy == "http://proxy-gallery:8080");
+        var booksHandler = created.Single(h => h.Proxy == "http://proxy-books:8080");
+        Assert.False(galleryHandler.Disposed);
+        Assert.False(booksHandler.Disposed);
+
+        // Unloading TestExtension evicts its proxy transport even though its settings stay in options, while ContentExtension's stays alive.
+        Assert.True(host.Unload("Convy.Tests.TestExtension"));
+        Assert.True(galleryHandler.Disposed);
+        Assert.False(booksHandler.Disposed);
+        Assert.Equal(3, changedCount);
+        Assert.Empty(domainsSeenInChanged[^1]);
+        var firstUnloaded = Assert.Single(unloadedEvents);
+        Assert.Equal("Convy.Tests.TestExtension", firstUnloaded.Package);
+        Assert.Empty(firstUnloaded.ProviderNames);
+
+        // Unloading ContentExtension evicts its proxy transport and reports its ISourceProvider.Name (Id).
+        Assert.True(host.Unload("Convy.Tests.ContentExtension"));
+        Assert.True(booksHandler.Disposed);
+        Assert.Equal(4, changedCount);
+        Assert.Equal(2, unloadedEvents.Count);
+        Assert.Equal("Convy.Tests.ContentExtension", unloadedEvents[1].Package);
+        Assert.Equal(["test-indexers"], unloadedEvents[1].ProviderNames);
+
+        host.Dispose();
+        Assert.Equal(1, monitor.DisposedSubscriptions);
+
+        // Even if a racing OnChange callback arrives after Dispose(), it must be a safe no-op.
+        monitor.InvokeAllEvenIfDisposed(new ExtensionsOptions { Path = folder });
+    }
+
+    private sealed class TrackingSiteHandler : DelegatingHandler
+    {
+        private readonly FakeSiteHandler _inner;
+
+        public TrackingSiteHandler(string? proxy)
+            : this(proxy, new FakeSiteHandler())
+        {
+        }
+
+        private TrackingSiteHandler(string? proxy, FakeSiteHandler inner)
+            : base(inner)
+        {
+            Proxy = proxy;
+            _inner = inner;
+        }
+
+        public string? Proxy { get; }
+
+        public bool Disposed { get; private set; }
+
+        public void Json(string url, string json) => _inner.Json(url, json);
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class MutableOptionsMonitor<T>(T value) : IOptionsMonitor<T>
+    {
+        private readonly List<Action<T, string?>> _allListeners = [];
+        private readonly List<Action<T, string?>> _activeListeners = [];
+
+        public T CurrentValue { get; private set; } = value;
+
+        public int DisposedSubscriptions { get; private set; }
+
+        public T Get(string? name) => CurrentValue;
+
+        public IDisposable OnChange(Action<T, string?> listener)
+        {
+            _allListeners.Add(listener);
+            _activeListeners.Add(listener);
+            return new Subscription(() =>
+            {
+                _activeListeners.Remove(listener);
+                DisposedSubscriptions++;
+            });
+        }
+
+        public void Update(T next)
+        {
+            CurrentValue = next;
+            foreach (var listener in _activeListeners.ToArray())
+            {
+                listener(next, null);
+            }
+        }
+
+        public void InvokeAllEvenIfDisposed(T next)
+        {
+            CurrentValue = next;
+            foreach (var listener in _allListeners.ToArray())
+            {
+                listener(next, null);
+            }
+        }
+
+        private sealed class Subscription(Action onDispose) : IDisposable
+        {
+            private int _disposed;
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    onDispose();
+                }
+            }
+        }
     }
 }
 
