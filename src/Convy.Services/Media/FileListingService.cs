@@ -1,4 +1,3 @@
-using Convy.Services.Extensions;
 using Convy.Sources;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -12,10 +11,6 @@ namespace Convy.Services.Media;
 /// </summary>
 public sealed class FileListingService
 {
-    /// <summary>The configured timeout, or the source's own when it needs longer.</summary>
-    private static TimeSpan Longest(TimeSpan configured, TimeSpan? source) =>
-        source is { } own && own > configured ? own : configured;
-
     private readonly ISearchCache _cache;
     private readonly ISourceRegistry _registry;
     private readonly IOptionsMonitor<FilesOptions> _options;
@@ -76,31 +71,41 @@ public sealed class FileListingService
             return cached;
         }
 
-        var source = await _registry.FindAsync(result.SourceId, cancellationToken).ConfigureAwait(false)
-                     ?? throw new ConvyRequestException(
-                         ConvyErrorCode.SourceUnavailable,
-                         $"Source '{result.SourceId}' of this result is no longer available.",
-                         new Dictionary<string, object?> { ["source_id"] = result.SourceId });
+        var source = await SourceCallRunner.FindRequiredSourceAsync(_registry, result.SourceId, cancellationToken).ConfigureAwait(false);
 
-        var timeout = Longest(TimeSpan.FromSeconds(Math.Max(1, _options.CurrentValue.MetadataTimeoutSeconds)), source.Timeout);
+        var timeout = SourceCallRunner.ResolveLongestTimeout(source, TimeSpan.FromSeconds(Math.Max(1, _options.CurrentValue.MetadataTimeoutSeconds)));
         var totalSeconds = Math.Round(timeout.TotalSeconds, 1);
         ReportProgress(progress, 0, totalSeconds, $"Fetching file list for '{result.Title}' from {source.Name}...");
-
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout);
-        using var waits = CallBudget.Within(timeout);
-
-        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-        var heartbeatTask = progress is not null
-            ? RunHeartbeatAsync(progress, result.Title, source.Name, timeout, heartbeatCts.Token)
-            : Task.CompletedTask;
 
         FileListing listing;
         try
         {
-            listing = await source.ListFilesAsync(result.ContentId, deadline.Token).ConfigureAwait(false);
+            listing = await SourceCallRunner.RunWithinBudgetAsync(timeout, async deadlineToken =>
+            {
+                using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(deadlineToken);
+                var heartbeatTask = progress is not null
+                    ? RunHeartbeatAsync(progress, result.Title, source.Name, timeout, heartbeatCts.Token)
+                    : Task.CompletedTask;
+
+                try
+                {
+                    return await source.ListFilesAsync(result.ContentId, deadlineToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    await heartbeatCts.CancelAsync().ConfigureAwait(false);
+                    try
+                    {
+                        await heartbeatTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Expected when the listing completes or times out.
+                    }
+                }
+            }, cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (SourceTimeoutException)
         {
             _logger.LogInformation("File list of {ResultId} ({Title}) not received within {Timeout} s.", result.Id, result.Title, timeout.TotalSeconds);
             ReportProgress(progress, totalSeconds, totalSeconds, $"Timed out fetching file list from {source.Name}.");
@@ -113,18 +118,6 @@ public sealed class FileListingService
                 $"Could not list the files of '{result.Title}': {ex.Message}",
                 ex,
                 new Dictionary<string, object?> { ["source_id"] = result.SourceId, ["result_id"] = result.Id });
-        }
-        finally
-        {
-            await heartbeatCts.CancelAsync().ConfigureAwait(false);
-            try
-            {
-                await heartbeatTask.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected when the listing completes or times out.
-            }
         }
 
         await _cache.SaveListingAsync(result.Id, listing, result.ExpiresAt, cancellationToken).ConfigureAwait(false);

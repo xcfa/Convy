@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Convy.Services.Files;
 
 /// <summary>Queries persisted linked file entries with optional filtering.</summary>
@@ -17,6 +19,7 @@ public class FileEntryFilter
     public string? InfoHash { get; set; }
 
     /// <summary>Substring match on torrent name.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? TorrentName { get; set; }
 
     /// <summary>Substring match on file path or target path.</summary>
@@ -41,6 +44,7 @@ public class FileEntryDto
     public required string InfoHash { get; set; }
     public required string FilePath { get; set; }
     public required string TargetPath { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? TorrentName { get; set; }
     public DateTimeOffset LinkedDate { get; set; }
 }

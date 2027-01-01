@@ -1,6 +1,8 @@
 using System.Threading;
 using System.Threading.Tasks;
+using Convy.Middleware;
 using Convy.Services.External;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Convy.Controllers.External;
@@ -10,7 +12,8 @@ namespace Convy.Controllers.External;
 /// job goes through Convy's rules like any other, so the archive may also land in the media library.
 /// </summary>
 [ApiController]
-[Route("api/jobs")]
+[Route("api/v1/jobs")]
+[ApiExplorerSettings(GroupName = "v1")]
 [TypeFilter(typeof(ApiErrorFilter))]
 public sealed class JobsApiController : ControllerBase
 {
@@ -26,7 +29,10 @@ public sealed class JobsApiController : ControllerBase
     /// <summary>The job's status and the gallery's progress.</summary>
     [HttpGet("{id}")]
     public async Task<ActionResult<ApiJobDto>> Get(string id, CancellationToken cancellationToken) =>
-        await _api.GetJobAsync(id, cancellationToken) is { } job ? job : NotFound(new ProblemDetails { Status = 404, Title = $"Job {id} does not exist." });
+        await _api.GetJobAsync(id, cancellationToken) is { } job
+            ? job
+            : ProblemDetailsWriter.ToObjectResult(
+                ProblemDetailsWriter.Create(StatusCodes.Status404NotFound, detail: $"Job {id} does not exist."));
 
     /// <summary>The finished CBZ; 404 until the download is complete.</summary>
     [HttpGet("{id}/archive")]

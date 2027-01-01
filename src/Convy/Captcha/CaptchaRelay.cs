@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using Convy.Middleware;
 using Convy.Services.Captcha;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -322,11 +323,8 @@ public sealed class CaptchaRelay : IDisposable
         }
     }
 
-    private static Task ProblemAsync(HttpContext http, int status, string message)
-    {
-        http.Response.StatusCode = status;
-        return http.Response.WriteAsJsonAsync(new { error = message });
-    }
+    private static Task ProblemAsync(HttpContext http, int status, string message) =>
+        ProblemDetailsWriter.WriteAsync(http, status, detail: message);
 
     public void Dispose() => _http.Dispose();
 

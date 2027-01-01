@@ -12,7 +12,8 @@ namespace Convy.Controllers.External;
 /// manifests, a search and a link lookup through a source.
 /// </summary>
 [ApiController]
-[Route("api/sources")]
+[Route("api/v1/sources")]
+[ApiExplorerSettings(GroupName = "v1")]
 [TypeFilter(typeof(ApiErrorFilter))]
 public sealed class SourcesApiController : ControllerBase
 {

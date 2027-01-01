@@ -1,4 +1,3 @@
-using Convy.Services.Extensions;
 using Convy.Services.Downloads;
 using Convy.Services.Jobs;
 using Convy.Services.Placement;
@@ -125,11 +124,7 @@ public sealed class MediaDownloadService
         }
 
         var result = await _listings.GetResultAsync(release.ResultId, cancellationToken).ConfigureAwait(false);
-        var source = await _registry.FindAsync(result.SourceId, cancellationToken).ConfigureAwait(false)
-                     ?? throw new ConvyRequestException(
-                         ConvyErrorCode.SourceUnavailable,
-                         $"Source '{result.SourceId}' of this result is no longer available.",
-                         new Dictionary<string, object?> { ["source_id"] = result.SourceId });
+        var source = await SourceCallRunner.FindRequiredSourceAsync(_registry, result.SourceId, cancellationToken).ConfigureAwait(false);
 
         var include = release.Include;
         var exclude = release.Exclude;
@@ -148,7 +143,8 @@ public sealed class MediaDownloadService
             ? FileSelection.All
             : new FileSelection(selected.Select(f => f.Path).ToList());
 
-        var payload = await ResolveAsync(source, result, cancellationToken).ConfigureAwait(false);
+        var timeout = SourceCallRunner.ResolveTimeout(source, _searchOptions.CurrentValue.SourceTimeoutSeconds);
+        var payload = await SourceCallRunner.ResolvePayloadAsync(source, result.ContentId, timeout, cancellationToken).ConfigureAwait(false);
         if (!selection.IsAll && payload is TorrentPayload { TorrentFile: null } torrent && listing?.TorrentFile is { } metadata)
         {
             // The listing came from the swarm: hand the metadata over so the client can
@@ -168,23 +164,20 @@ public sealed class MediaDownloadService
 
         var releaseMetadata = MergeMetadata(result.Properties, (payload as GalleryPayload)?.Metadata);
 
-        return new StartJobRequest
-        {
-            Payload = payload,
-            Selection = selection,
-            Category = category.Id,
-            ClientCategory = category.ClientCategory,
-            Subpath = release.Subpath,
-            Title = result.Title,
-            SizeBytes = sizeBytes,
-            FileCount = fileCount,
-            ResultId = result.Id,
-            SourceId = result.SourceId,
-            OriginUrl = result.InfoUrl,
-            OriginQuery = result.MatchedQueries.FirstOrDefault(),
-            Instruction = instruction,
-            Metadata = releaseMetadata,
-        };
+        return SourceCallRunner.CreateStartJobRequest(
+            payload: payload,
+            selection: selection,
+            category: category,
+            title: result.Title,
+            sourceId: result.SourceId,
+            sizeBytes: sizeBytes,
+            fileCount: fileCount,
+            subpath: release.Subpath,
+            resultId: result.Id,
+            originUrl: result.InfoUrl,
+            originQuery: result.MatchedQueries.FirstOrDefault(),
+            instruction: instruction,
+            metadata: releaseMetadata);
     }
 
     private static IReadOnlyDictionary<string, string>? MergeMetadata(
@@ -208,34 +201,6 @@ public sealed class MediaDownloadService
         }
 
         return merged;
-    }
-
-    private async Task<DownloadPayload> ResolveAsync(IContentSource source, CachedResult result, CancellationToken cancellationToken)
-    {
-        var timeout = source.Timeout ?? TimeSpan.FromSeconds(Math.Max(1, _searchOptions.CurrentValue.SourceTimeoutSeconds));
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout);
-        using var waits = CallBudget.Within(timeout);
-
-        try
-        {
-            return await source.ResolveAsync(result.ContentId, deadline.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new ConvyRequestException(
-                ConvyErrorCode.SourceTimeout,
-                $"{source.Name} did not provide the download within {timeout.TotalSeconds:0} s.",
-                new Dictionary<string, object?> { ["source_id"] = source.Id });
-        }
-        catch (SourceException ex)
-        {
-            throw new ConvyRequestException(
-                ConvyErrorCode.SourceError,
-                $"{source.Name} could not provide the download: {ex.Message}",
-                ex,
-                new Dictionary<string, object?> { ["source_id"] = source.Id });
-        }
     }
 }
 

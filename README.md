@@ -187,6 +187,12 @@ qBittorrent credentials in environment variables or Docker secrets.
 - `Convy:RulesPath` — path to the YAML rules file (default `config/rules.yaml`)
 - `ConnectionStrings:SQLite` — EF Core/SQLite connection string for the local database
   that stores linked files and tracker state
+- `ForwardedHeaders:KnownProxies` / `ForwardedHeaders:KnownIPNetworks` / `ForwardedHeaders:ForwardLimit` —
+  trusted reverse proxies and CIDR networks whose `X-Forwarded-For` / `X-Forwarded-Proto` headers
+  are applied before the IP allow-list runs (default `ForwardLimit` is `1`; spoofed headers from
+  untrusted peers are ignored). Example:
+  `ForwardedHeaders__KnownProxies__0=172.18.0.2`,
+  `ForwardedHeaders__KnownIPNetworks__0=172.18.0.0/16`.
 
 ### Webhooks
 
@@ -547,20 +553,22 @@ through a small REST API behind the MCP key (`MCP__APIKEY`, as `X-Api-Key` or
 
 | Method and path | What it does |
 | --- | --- |
-| `GET /api/sources` | the gallery sources: `id`, `name`, `status`, `domains`, `nsfw`, `languages`, `defaultAgeRating`, `canSearch`, `filters` |
-| `GET /api/sources/{id}/search?q=&language=&page=&<filter>=` | a page of releases (`items`, `nextPage`); an empty `q` is the site's front page; any other parameter is a filter of the source's `filters` |
-| `GET /api/sources/{id}/resolve?url=` | the release a link of the site points to (`404` when the source has none) |
-| `POST /api/jobs` `{ "sourceId", "contentId", "category"? }` | starts a download job (or returns the running one for the same release): `jobId` |
-| `GET /api/jobs/{id}` | `status`, `title`, `pagesDone`, `pagesTotal`, `sizeBytes`, `archiveReady`, `error` |
-| `GET /api/jobs/{id}/archive` | streams the CBZ once `archiveReady` is true (range requests supported) |
+| `GET /api/v1/sources` | the gallery sources: `id`, `name`, `status`, `domains`, `nsfw`, `languages`, `defaultAgeRating`, `canSearch`, `filters` |
+| `GET /api/v1/sources/{id}/search?q=&language=&page=&<filter>=` | a page of releases (`items`, `nextPage`); an empty `q` is the site's front page; any other parameter is a filter of the source's `filters` |
+| `GET /api/v1/sources/{id}/resolve?url=` | the release a link of the site points to (`404` when the source has none) |
+| `POST /api/v1/jobs` `{ "sourceId", "contentId", "category"? }` | starts a download job (or returns the running one for the same release): `jobId` |
+| `GET /api/v1/jobs/{id}` | `status`, `title`, `pagesDone`, `pagesTotal`, `sizeBytes`, `archiveReady`, `error` |
+| `GET /api/v1/jobs/{id}/archive` | streams the CBZ once `archiveReady` is true (range requests supported) |
 | `/api/captcha/…` | the API of the service of checks, relayed with Convy's key (see [Bot checks](#bot-checks-and-captchas)) |
 
-Errors are `{ "error": "…" }` with `400` (a bad request: a missing parameter, a source that
-does not browse asked without `q`, an unknown category), `401` (the site refused the source's
-credentials), `403` (the site asks to prove this is not a robot: `challengeUrl` names the page,
-and `challengeId` the check that waits for a person at the service of checks), `404`
+Errors follow RFC 7807 `ProblemDetails` (`application/problem+json` with `type`, `title`,
+`status`, `detail`) with `400` (a bad request: a missing parameter, a source that
+does not browse asked without `q`, an unknown category), `401` (missing/invalid API key, or
+the site refused the source's credentials), `403` (blocked IP, or the site asks to prove this
+is not a robot: `challengeUrl` names the page, and `challengeId` the check that waits for a
+person at the service of checks), `404`
 (unknown source, job or link), `409` (the same release is already being downloaded by a job
-Convy could not reuse), `502` (the site failed), `503` (downloads are off: no
+Convy could not reuse), `502` (the site failed), `503` (API key unset or downloads are off: no
 `gallery.downloads_path`) or `504` (the site timed out). A job started here is placed like any
 other: the rules see the category's client category as `Category` (`Provider == gallery`).
 
@@ -784,12 +792,12 @@ hard-linked again (`ln`, `cp -l`). How Convy itself could guarantee this is open
 ### Immediate placement
 
 The sync interval only decides how quickly finished downloads are placed. To place them
-right away, call `POST /sync`: it queues a cycle outside the schedule (a call during a running
-cycle starts another one right after it). It fits qBittorrent's *Run external program on
-torrent finished* option:
+right away, call `POST /api/v1/sync/queue`: it queues a cycle outside the schedule (a call
+during a running cycle starts another one right after it). It fits qBittorrent's *Run
+external program on torrent finished* option:
 
 ```bash
-curl -fsS -X POST http://convy:8080/sync
+curl -fsS -X POST http://convy:8080/api/v1/sync/queue
 ```
 
 ## Health check
@@ -864,9 +872,10 @@ pages show the last list (for a few seconds after a start, "Listing the sources�
 
 The UI is **off until sign-in is configured**. Users sign in with OpenID Connect; Convy is
 tested against Authelia's behaviour, but any provider with the authorization-code flow works.
-Only `/`, its assets and `/api/ui` are protected this way: `/mcp` keeps its API key, and
-`/sync`, `/health` and `/api/v1` stay behind the IP allow-list alone, so hooks and the agent
-need no sign-in. The IP allow-list applies to the UI as well.
+Only `/`, its assets and `/api/ui` are protected this way: `/mcp`, `/api/v1/sources`,
+`/api/v1/jobs` and `/api/captcha` keep the API key, and `/health` and the rest of `/api/v1`
+stay behind the IP allow-list alone, so hooks and the agent need no sign-in. The IP
+allow-list applies to the UI as well.
 
 | Setting | Purpose |
 | --- | --- |
@@ -950,8 +959,8 @@ Things that commonly go wrong:
   nginx's), the browser gets a 500. Convy keeps that request small — the `state` parameter
   is a short key (the sign-in state stays on the server) and every callback clears the
   cookies of earlier, abandoned sign-ins — but `server.buffers.read` in Authelia can also be
-  raised. Either way, keep `/mcp`, `/sync` and `/health` out of forward auth: the agent and
-  hooks cannot sign in.
+  raised. Either way, keep `/mcp`, `/api/v1`, `/api/captcha` and `/health` out of forward auth:
+  the agent and hooks cannot sign in.
 
 Sessions last 12 hours (sliding). The keys that protect the session cookie are stored next
 to the database in `keys/` (e.g. `/var/lib/convy/keys`), so keep that directory on the

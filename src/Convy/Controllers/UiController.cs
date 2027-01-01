@@ -17,7 +17,7 @@ namespace Convy.Controllers;
 [UiController]
 [Route("api/ui")]
 [Authorize(Policy = UiSetup.Policy)]
-[ApiExplorerSettings(IgnoreApi = true)]
+[ApiExplorerSettings(GroupName = "ui")]
 [ServiceFilter(typeof(UiRequestErrorFilter))]
 public sealed class UiController : ControllerBase
 {
