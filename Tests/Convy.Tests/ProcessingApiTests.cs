@@ -6,6 +6,7 @@ using Convy.Controllers.External;
 using Convy.Data.Context;
 using Convy.Infrastructure.Helpers;
 using Convy.Mcp;
+using Convy.Middleware;
 using Convy.PathExpressions.Mappings;
 using Convy.Services.Downloaders.Gallery;
 using Convy.Services.Downloads;
@@ -85,10 +86,12 @@ public sealed class ProcessingApiTests : IAsyncLifetime
         builder.Services.AddSingleton<MediaCatalogService>();
         builder.Services.AddSingleton<GalleryApiService>();
         builder.Services.AddSingleton<ProcessingApiService>();
+        builder.Services.AddProblemDetails();
         builder.Services.AddSingleton<McpApiKeyValidator>();
         builder.Services.AddConvyMcp(builder.Configuration);
 
         _app = builder.Build();
+        _app.UseConvyApiKey();
         _app.MapConvyMcp();
         _app.MapControllers();
         await _app.StartAsync();
@@ -110,11 +113,13 @@ public sealed class ProcessingApiTests : IAsyncLifetime
     [Fact]
     public async Task UnauthenticatedRequestsReturn401()
     {
-        var listResp = await _unauthenticatedClient.GetAsync("/api/jobs?status=handed_off");
+        var listResp = await _unauthenticatedClient.GetAsync("/api/v1/jobs?status=handed_off");
         Assert.Equal(HttpStatusCode.Unauthorized, listResp.StatusCode);
+        Assert.Equal(ProblemDetailsWriter.MediaType, listResp.Content.Headers.ContentType?.MediaType);
 
-        var claimResp = await _unauthenticatedClient.PostAsJsonAsync("/api/jobs/j_1/claim", new { });
+        var claimResp = await _unauthenticatedClient.PostAsJsonAsync("/api/v1/jobs/j_1/claim", new { });
         Assert.Equal(HttpStatusCode.Unauthorized, claimResp.StatusCode);
+        Assert.Equal(ProblemDetailsWriter.MediaType, claimResp.Content.Headers.ContentType?.MediaType);
     }
 
     [Fact]
@@ -123,18 +128,35 @@ public sealed class ProcessingApiTests : IAsyncLifetime
         var j1 = await SeedJobAsync(JobStatus.HandedOff, destination: "/data/media/music");
         await SeedJobAsync(JobStatus.Completed, destination: null);
 
-        var ok = await _client.GetAsync("/api/jobs?status=handed_off&limit=10");
+        var ok = await _client.GetAsync("/api/v1/jobs?status=handed_off&limit=10");
         Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
-        var body = await ok.Content.ReadFromJsonAsync<JobsResponse>();
+        var rawJson = await ok.Content.ReadAsStringAsync();
+        using (var doc = JsonDocument.Parse(rawJson))
+        {
+            var jobEl = Assert.Single(doc.RootElement.GetProperty("jobs").EnumerateArray());
+            // Verify REST v1 camelCase contract and omission of null properties.
+            Assert.Equal(j1.JobId, jobEl.GetProperty("jobId").GetString());
+            Assert.True(jobEl.TryGetProperty("createdAt", out _));
+            Assert.False(jobEl.TryGetProperty("job_id", out _));
+            Assert.False(jobEl.TryGetProperty("created_at", out _));
+            Assert.False(jobEl.TryGetProperty("speedBytesPerSecond", out _));
+            Assert.False(jobEl.TryGetProperty("downloadedBytes", out _));
+            Assert.False(jobEl.TryGetProperty("error", out _));
+            Assert.False(jobEl.TryGetProperty("releases", out _));
+            Assert.DoesNotContain(jobEl.EnumerateObject(), p => p.Value.ValueKind == JsonValueKind.Null);
+        }
+
+        var body = JsonSerializer.Deserialize<ApiJobsListResponse>(rawJson, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         Assert.NotNull(body);
         var only = Assert.Single(body.Jobs);
         Assert.Equal(j1.JobId, only.JobId);
         Assert.Equal("handed_off", only.Status);
 
-        var bad = await _client.GetAsync("/api/jobs?status=bogus");
+        var bad = await _client.GetAsync("/api/v1/jobs?status=bogus");
         Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+        Assert.Equal(ProblemDetailsWriter.MediaType, bad.Content.Headers.ContentType?.MediaType);
         var err = await bad.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Contains("Unknown status", err.GetProperty("error").GetString());
+        Assert.Contains("Unknown status", err.GetProperty("detail").GetString());
     }
 
     [Fact]
@@ -144,57 +166,69 @@ public sealed class ProcessingApiTests : IAsyncLifetime
         _fs.Directories.Add($"/data/processing/{job.JobId}");
 
         // 404 for unknown job
-        var notFound = await _client.PostAsJsonAsync("/api/jobs/j_9999/claim", new { });
+        var notFound = await _client.PostAsJsonAsync("/api/v1/jobs/j_9999/claim", new { });
         Assert.Equal(HttpStatusCode.NotFound, notFound.StatusCode);
+        Assert.Equal(ProblemDetailsWriter.MediaType, notFound.Content.Headers.ContentType?.MediaType);
         var notFoundBody = await notFound.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Contains("j_9999", notFoundBody.GetProperty("error").GetString());
+        Assert.Contains("j_9999", notFoundBody.GetProperty("detail").GetString());
 
         // Claim -> 200 processing
-        var claimResp = await _client.PostAsJsonAsync($"/api/jobs/{job.JobId}/claim", new { });
+        var claimResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/claim", new { });
         Assert.Equal(HttpStatusCode.OK, claimResp.StatusCode);
-        var claimed = await claimResp.Content.ReadFromJsonAsync<JobDto>();
+        var claimed = await claimResp.Content.ReadFromJsonAsync<ApiProcessingJobDto>();
         Assert.Equal("processing", claimed!.Status);
 
-        // Duplicate claim without force -> 409 ApiErrorDto
-        var conflictResp = await _client.PostAsJsonAsync($"/api/jobs/{job.JobId}/claim", new { });
+        // Duplicate claim without force -> 409 ProblemDetails
+        var conflictResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/claim", new { });
         Assert.Equal(HttpStatusCode.Conflict, conflictResp.StatusCode);
+        Assert.Equal(ProblemDetailsWriter.MediaType, conflictResp.Content.Headers.ContentType?.MediaType);
         var conflictBody = await conflictResp.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.False(string.IsNullOrWhiteSpace(conflictBody.GetProperty("error").GetString()));
+        Assert.False(string.IsNullOrWhiteSpace(conflictBody.GetProperty("detail").GetString()));
 
         // Force re-claim -> 200
-        var forceResp = await _client.PostAsJsonAsync($"/api/jobs/{job.JobId}/claim", new { force = true });
+        var forceResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/claim", new { force = true });
         Assert.Equal(HttpStatusCode.OK, forceResp.StatusCode);
 
-        // Fail with empty error -> 400 ApiErrorDto
-        var emptyFailResp = await _client.PostAsJsonAsync($"/api/jobs/{job.JobId}/fail", new { error = "  " });
+        // Fail with empty error -> 400 ProblemDetails
+        var emptyFailResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/fail", new { error = "  " });
         Assert.Equal(HttpStatusCode.BadRequest, emptyFailResp.StatusCode);
+        Assert.Equal(ProblemDetailsWriter.MediaType, emptyFailResp.Content.Headers.ContentType?.MediaType);
         var emptyFailBody = await emptyFailResp.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Contains("error", emptyFailBody.GetProperty("error").GetString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("error", emptyFailBody.GetProperty("detail").GetString(), StringComparison.OrdinalIgnoreCase);
 
         // Fail -> 200 processing_failed, cleanup default false
-        var failResp = await _client.PostAsJsonAsync($"/api/jobs/{job.JobId}/fail", new { error = "beets exit 1" });
+        var failResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/fail", new { error = "beets exit 1" });
         Assert.Equal(HttpStatusCode.OK, failResp.StatusCode);
-        var failed = await failResp.Content.ReadFromJsonAsync<ProcessingActionResponse>();
+        var failedRaw = await failResp.Content.ReadAsStringAsync();
+        using (var doc = JsonDocument.Parse(failedRaw))
+        {
+            Assert.True(doc.RootElement.TryGetProperty("cleanedUp", out var cleanedUpEl));
+            Assert.False(cleanedUpEl.GetBoolean());
+            Assert.False(doc.RootElement.TryGetProperty("cleaned_up", out _));
+        }
+
+        var failed = JsonSerializer.Deserialize<ApiProcessingActionResponse>(failedRaw, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         Assert.Equal("processing_failed", failed!.Job.Status);
         Assert.Equal("beets exit 1", failed.Job.Error);
         Assert.False(failed.CleanedUp);
 
         // Re-claim processing_failed -> 200 processing
-        var reclaimResp = await _client.PostAsJsonAsync($"/api/jobs/{job.JobId}/claim", new { });
+        var reclaimResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/claim", new { });
         Assert.Equal(HttpStatusCode.OK, reclaimResp.StatusCode);
 
-        // Complete -> 200 completed, cleaned_up true
-        var completeResp = await _client.PostAsJsonAsync($"/api/jobs/{job.JobId}/complete", new { });
+        // Complete -> 200 completed, cleanedUp true
+        var completeResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/complete", new { });
         Assert.Equal(HttpStatusCode.OK, completeResp.StatusCode);
-        var completed = await completeResp.Content.ReadFromJsonAsync<ProcessingActionResponse>();
+        var completed = await completeResp.Content.ReadFromJsonAsync<ApiProcessingActionResponse>();
         Assert.Equal("completed", completed!.Job.Status);
         Assert.Equal("/data/media/music/Album", completed.Job.Path);
         Assert.True(completed.CleanedUp);
         Assert.Contains($"/data/processing/{job.JobId}", _fs.DeletedDirectories);
 
         // Complete again -> 409
-        var secondComplete = await _client.PostAsJsonAsync($"/api/jobs/{job.JobId}/complete", new { });
+        var secondComplete = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/complete", new { });
         Assert.Equal(HttpStatusCode.Conflict, secondComplete.StatusCode);
+        Assert.Equal(ProblemDetailsWriter.MediaType, secondComplete.Content.Headers.ContentType?.MediaType);
     }
 
     [Fact]
@@ -202,15 +236,16 @@ public sealed class ProcessingApiTests : IAsyncLifetime
     {
         var job = await SeedJobAsync(JobStatus.HandedOff, destination: "/data/media/music");
 
-        var resp = await _client.GetAsync($"/api/jobs/{job.JobId}");
+        var resp = await _client.GetAsync($"/api/v1/jobs/{job.JobId}");
         Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
         var dto = await resp.Content.ReadFromJsonAsync<ApiJobDto>();
         Assert.NotNull(dto);
         Assert.Equal(job.JobId, dto.JobId);
         Assert.Equal("handed_off", dto.Status);
 
-        var missing = await _client.GetAsync("/api/jobs/j_99999");
+        var missing = await _client.GetAsync("/api/v1/jobs/j_99999");
         Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.Equal(ProblemDetailsWriter.MediaType, missing.Content.Headers.ContentType?.MediaType);
     }
 
     private async Task<JobRecord> SeedJobAsync(JobStatus status, string? destination)

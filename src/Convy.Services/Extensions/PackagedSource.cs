@@ -227,9 +227,9 @@ public sealed class PackagedSource : ExtensionUnit, IFileSource
 
     /// <summary>
     /// GET a .torrent with the source's proxy, cookies and <see cref="Content.ContentSource.FetchHeaders"/>: the address
-    /// must be on the source's hosts; a redirect elsewhere (an indexer in Prowlarr's redirect mode sends the tracker's
-    /// own link) is followed without the headers and cookies, which stay with the address's own host. A redirect to a
-    /// <c>magnet:</c> link, or a body that is one, is that link.
+    /// and every HTTP redirect hop must stay on the source's hosts; a redirect to another covered host goes without the
+    /// headers and cookies, which stay with the address's own host. A redirect to a <c>magnet:</c> link, or a body that
+    /// is one, is that link.
     /// </summary>
     private async Task<(byte[]? Torrent, string? Magnet)> FetchTorrentAsync(Uri url, CancellationToken cancellationToken)
     {
@@ -285,12 +285,23 @@ public sealed class PackagedSource : ExtensionUnit, IFileSource
                 {
                     var location = response.Headers.Location
                                    ?? throw new SourceException(SourceErrorKind.Error, "The .torrent address redirects without a location.");
-                    if (location.IsAbsoluteUri && location.Scheme == "magnet")
+                    if (location.IsAbsoluteUri && string.Equals(location.Scheme, "magnet", StringComparison.OrdinalIgnoreCase))
                     {
                         return (null, location.OriginalString);
                     }
 
-                    current = location.IsAbsoluteUri ? location : new Uri(current, location);
+                    var nextUri = location.IsAbsoluteUri ? location : new Uri(current, location);
+                    if (nextUri.Scheme != Uri.UriSchemeHttp && nextUri.Scheme != Uri.UriSchemeHttps)
+                    {
+                        throw new SourceException(SourceErrorKind.Error, $"The .torrent address redirects to an unsupported '{nextUri.Scheme}:' address.");
+                    }
+
+                    if (!covers(nextUri))
+                    {
+                        throw new SourceException(SourceErrorKind.Error, $"{Name} may not fetch {nextUri.Scheme}://{nextUri.Host}: it is not among its hosts.");
+                    }
+
+                    current = nextUri;
                     continue;
                 }
 

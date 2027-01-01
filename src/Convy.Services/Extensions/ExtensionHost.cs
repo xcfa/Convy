@@ -34,6 +34,9 @@ public sealed record LoadedExtension(
 /// <summary>A package in the extensions folder that could not be loaded.</summary>
 public sealed record ExtensionProblem(string File, string Message);
 
+/// <summary>Identifiers of an unloaded extension package and its providers, without holding live extension references.</summary>
+public sealed record ExtensionUnloaded(string Package, IReadOnlyList<string> ProviderNames);
+
 /// <summary>
 /// Loads the source extensions of the extensions folder the way Shizuka does (the package audit, the API range, a
 /// collectible load context each, the manifests checked). A site's package (the shared
@@ -56,6 +59,14 @@ public sealed class ExtensionHost : ISourceProvider, ISourceProviderGroup, IDisp
     private readonly List<(LoadedExtension Extension, ExtensionLoadContext Context)> _loaded = [];
     private readonly List<ExtensionProblem> _problems = [];
     private readonly ConcurrentDictionary<string, IReadOnlyList<PackagedSource>> _listed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly IDisposable? _optionsSubscription;
+    private int _disposed;
+
+    /// <summary>Raised outside the internal lock after an extension package is loaded or unloaded.</summary>
+    public event Action? Changed;
+
+    /// <summary>Raised outside the internal lock after an extension package is unloaded.</summary>
+    public event Action<ExtensionUnloaded>? Unloaded;
 
     /// <summary>The API of Convy's own sources, as the extensions reference it: the versions this server runs.</summary>
     public static SourceApiRange ContentApiRange { get; } = new(new Version(2, 0), Content.ConvySourcesApi.Version);
@@ -87,6 +98,7 @@ public sealed class ExtensionHost : ISourceProvider, ISourceProviderGroup, IDisp
         _logger = loggers.CreateLogger<ExtensionHost>();
         _handlers = handlers;
         CaptchaHttp = new HttpClient(captchaHandler) { Timeout = Timeout.InfiniteTimeSpan };
+        _optionsSubscription = _options.OnChange(OnOptionsChanged);
     }
 
     public string Name => ProviderName;
@@ -144,7 +156,7 @@ public sealed class ExtensionHost : ISourceProvider, ISourceProviderGroup, IDisp
     /// <summary>The connections of the sources with one proxy (none: <c>null</c>), made once.</summary>
     internal SourceTransport Transport(string? proxy)
     {
-        var key = string.IsNullOrWhiteSpace(proxy) ? "" : proxy.Trim();
+        var key = NormalizeProxy(proxy);
         return _transports.GetOrAdd(key, k =>
         {
             var transport = new SourceTransport(_handlers(k.Length == 0 ? null : k));
@@ -152,6 +164,46 @@ public sealed class ExtensionHost : ISourceProvider, ISourceProviderGroup, IDisp
             transport.Client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("Convy", "1.0"));
             return transport;
         });
+    }
+
+    private static string NormalizeProxy(string? proxy) =>
+        string.IsNullOrWhiteSpace(proxy) ? "" : proxy.Trim();
+
+    private void OnOptionsChanged(ExtensionsOptions options, string? _)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        EvictUnusedTransports(options);
+    }
+
+    private void EvictUnusedTransports(ExtensionsOptions options)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        HashSet<string> active;
+        lock (_loaded)
+        {
+            active = _loaded
+                .SelectMany(l => l.Extension.Units)
+                .Select(u => options.For(u.SettingsId))
+                .Where(entry => entry.Enabled)
+                .Select(entry => NormalizeProxy(entry.Proxy))
+                .ToHashSet(StringComparer.Ordinal);
+        }
+
+        foreach (var key in _transports.Keys)
+        {
+            if (!active.Contains(key) && _transports.TryRemove(key, out var transport))
+            {
+                transport.Dispose();
+            }
+        }
     }
 
     /// <summary>The transport of a proxy setting: no automatic redirects (the source's HTTP follows them and checks each address), no automatic cookies (each source has its own jar).</summary>
@@ -242,6 +294,7 @@ public sealed class ExtensionHost : ISourceProvider, ISourceProviderGroup, IDisp
     /// <summary>Loads one package file; a failure is an <see cref="ExtensionProblem"/>, never an exception.</summary>
     public void Load(string file)
     {
+        var loaded = false;
         try
         {
             var package = ExtensionPackage.Read(File.ReadAllBytes(file), Options.Trusted, [Content.ConvySourcesApi.AssemblyName]);
@@ -263,6 +316,7 @@ public sealed class ExtensionHost : ISourceProvider, ISourceProviderGroup, IDisp
                 }
 
                 Activate(package, file);
+                loaded = true;
             }
         }
         catch (Exception ex) when (ex is ExtensionPackageException or ExtensionLoadException or IOException or UnauthorizedAccessException)
@@ -275,11 +329,17 @@ public sealed class ExtensionHost : ISourceProvider, ISourceProviderGroup, IDisp
 
             _logger.LogError(ex, "Extension {File} was not loaded: {Message}", Path.GetFileName(file), ex.Message);
         }
+
+        if (loaded)
+        {
+            Changed?.Invoke();
+        }
     }
 
     /// <summary>Unloads the package of <paramref name="package"/>'s name: its sources go with it. False — none such is loaded.</summary>
     public bool Unload(string package)
     {
+        ExtensionUnloaded unloaded;
         lock (_loaded)
         {
             var index = _loaded.FindIndex(l => string.Equals(l.Extension.Package.Package, package, StringComparison.OrdinalIgnoreCase));
@@ -295,10 +355,17 @@ public sealed class ExtensionHost : ISourceProvider, ISourceProviderGroup, IDisp
                 _listed.TryRemove(provider.Id, out _);
             }
 
+            unloaded = new ExtensionUnloaded(
+                extension.Package.Package,
+                extension.Providers.Select(p => ((ISourceProvider)p).Name).ToList());
             context.Unload();
             _logger.LogInformation("Unloaded extension {Package}.", extension.Package.Package);
-            return true;
         }
+
+        EvictUnusedTransports(Options);
+        Unloaded?.Invoke(unloaded);
+        Changed?.Invoke();
+        return true;
     }
 
     /// <summary>Forgets the problem of a file that is no longer there.</summary>
@@ -446,6 +513,13 @@ public sealed class ExtensionHost : ISourceProvider, ISourceProviderGroup, IDisp
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _optionsSubscription?.Dispose();
+
         lock (_loaded)
         {
             foreach (var (_, context) in _loaded)
@@ -457,12 +531,14 @@ public sealed class ExtensionHost : ISourceProvider, ISourceProviderGroup, IDisp
             _listed.Clear();
         }
 
-        foreach (var transport in _transports.Values)
+        foreach (var key in _transports.Keys)
         {
-            transport.Dispose();
+            if (_transports.TryRemove(key, out var transport))
+            {
+                transport.Dispose();
+            }
         }
 
-        _transports.Clear();
         CaptchaHttp.Dispose();
     }
 }

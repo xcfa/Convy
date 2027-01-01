@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using Convy.Middleware;
 using Convy.Services.Captcha;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -195,6 +196,12 @@ public sealed class CaptchaRelay : IDisposable
     private static string? Text(JsonNode? node) =>
         node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 
+    private static readonly WebSocketPipeOptions PassthroughOptions = new()
+    {
+        DownFaultStatus = WebSocketCloseStatus.EndpointUnavailable,
+        ForwardClientClose = true,
+    };
+
     private async Task PipeAsync(HttpContext http, string path)
     {
         if (!http.WebSockets.IsWebSocketRequest)
@@ -228,66 +235,9 @@ public sealed class CaptchaRelay : IDisposable
 
         using (outer)
         using (var inner = await http.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false))
+        using (var pipe = new WebSocketPipe(inner, outer, PassthroughOptions))
         {
-            using var stop = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted);
-            var down = CopyAsync(outer, inner, stop.Token);
-            var up = CopyAsync(inner, outer, stop.Token);
-            await Task.WhenAny(down, up).ConfigureAwait(false);
-            // One side closed and its close went on: the other's answer to it ends the second copy. A cancelled receive
-            // would abort the socket instead of closing it.
-            await Task.WhenAny(Task.WhenAll(down, up), Task.Delay(TimeSpan.FromSeconds(5), stop.Token)).ConfigureAwait(false);
-            await stop.CancelAsync().ConfigureAwait(false);
-            await Task.WhenAll(Quietly(down), Quietly(up)).ConfigureAwait(false);
-            await CloseAsync(inner, down.IsFaulted ? WebSocketCloseStatus.EndpointUnavailable : WebSocketCloseStatus.NormalClosure).ConfigureAwait(false);
-            await CloseAsync(outer, WebSocketCloseStatus.NormalClosure).ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>Messages from <paramref name="from"/> to <paramref name="to"/> as they are, until either side closes.</summary>
-    private static async Task CopyAsync(WebSocket from, WebSocket to, CancellationToken ct)
-    {
-        var buffer = new byte[16 * 1024];
-        while (true)
-        {
-            var result = await from.ReceiveAsync(buffer, ct).ConfigureAwait(false);
-            if (result.MessageType == WebSocketMessageType.Close)
-            {
-                // The other side may have closed first: the close still answers it, with this side's code.
-                if (to.State is WebSocketState.Open or WebSocketState.CloseReceived)
-                {
-                    await to.CloseOutputAsync(result.CloseStatus ?? WebSocketCloseStatus.NormalClosure, result.CloseStatusDescription, ct).ConfigureAwait(false);
-                }
-
-                return;
-            }
-
-            await to.SendAsync(buffer.AsMemory(0, result.Count), result.MessageType, result.EndOfMessage, ct).ConfigureAwait(false);
-        }
-    }
-
-    private static async Task Quietly(Task task)
-    {
-        try
-        {
-            await task.ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException)
-        {
-        }
-    }
-
-    private static async Task CloseAsync(WebSocket socket, WebSocketCloseStatus status)
-    {
-        try
-        {
-            if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
-            {
-                using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await socket.CloseAsync(status, "", limit.Token).ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException)
-        {
+            await pipe.RunAsync(http.RequestAborted).ConfigureAwait(false);
         }
     }
 
@@ -322,11 +272,8 @@ public sealed class CaptchaRelay : IDisposable
         }
     }
 
-    private static Task ProblemAsync(HttpContext http, int status, string message)
-    {
-        http.Response.StatusCode = status;
-        return http.Response.WriteAsJsonAsync(new { error = message });
-    }
+    private static Task ProblemAsync(HttpContext http, int status, string message) =>
+        ProblemDetailsWriter.WriteAsync(http, status, detail: message);
 
     public void Dispose() => _http.Dispose();
 

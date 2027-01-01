@@ -2,7 +2,6 @@ using Convy.Services.Downloaders.Gallery;
 using Convy.Services.Downloads;
 using Convy.Services.Jobs;
 using Convy.Services.Media;
-using Convy.Services.Extensions;
 using Convy.Sources;
 using Microsoft.Extensions.Options;
 
@@ -48,7 +47,7 @@ public sealed class GalleryApiService
         return sources.OfType<IGallerySource>().Select(s => new ApiSourceDto(
             s.Id,
             s.Name,
-            s.Status.ToString().ToLowerInvariant(),
+            SourceStatusNames.ToName(s.Status),
             s.StatusMessage,
             s.Manifest.Domains,
             s.Manifest.Nsfw,
@@ -145,26 +144,23 @@ public sealed class GalleryApiService
 
         try
         {
-            var started = await _jobs.StartAsync(new StartJobRequest
-            {
-                Payload = gallery,
-                Selection = FileSelection.All,
-                Category = category.Id,
-                ClientCategory = category.ClientCategory,
-                Title = gallery.Title,
-                FileCount = 1,
-                SourceId = source.Id,
-                OriginUrl = gallery.InfoUrl,
-                Metadata = gallery.Metadata,
-            }, cancellationToken).ConfigureAwait(false);
+            var started = await _jobs.StartAsync(
+                SourceCallRunner.CreateStartJobRequest(
+                    payload: gallery,
+                    selection: FileSelection.All,
+                    category: category,
+                    title: gallery.Title,
+                    sourceId: source.Id,
+                    fileCount: 1,
+                    originUrl: gallery.InfoUrl,
+                    metadata: gallery.Metadata),
+                cancellationToken).ConfigureAwait(false);
             return await GetJobAsync(started.Job.JobId, cancellationToken).ConfigureAwait(false)
                    ?? throw new ApiException(500, "The job was started but cannot be read back.");
         }
         catch (ConvyRequestException ex)
         {
-            // The same release in flight already (a race with another client) is a conflict; anything else the job
-            // layer refuses (a bad category, nothing to download) is the request's fault.
-            throw new ApiException(ex.Message.Contains("same download", StringComparison.Ordinal) || ex.Message.Contains("already", StringComparison.Ordinal) ? 409 : 400, ex.Message, ex);
+            throw new ApiException(SourceCallRunner.MapErrorCodeToHttpStatus(ex.Code), ex.Message, ex);
         }
     }
 
@@ -177,11 +173,8 @@ public sealed class GalleryApiService
             return null;
         }
 
-        var release = view.Job.Releases[0];
-        var download = release.Provider == DownloadProviders.Gallery
-            ? await Downloader().FindAsync(release.ItemRef, cancellationToken).ConfigureAwait(false)
-            : null;
-        var ready = download is { State: GalleryDownloadState.Completed } && File.Exists(download.ArchivePath);
+        var download = await FindGalleryDownloadAsync(view, cancellationToken).ConfigureAwait(false);
+        var ready = IsArchiveReady(download);
         return new ApiJobDto(
             view.Job.JobId,
             view.Status.ToName(),
@@ -198,22 +191,32 @@ public sealed class GalleryApiService
     {
         var view = await _jobs.GetAsync(jobId, cancellationToken).ConfigureAwait(false)
                    ?? throw new ApiException(404, $"Job {jobId} does not exist.");
-        var release = view.Job.Releases[0];
-        if (release.Provider != DownloadProviders.Gallery)
+        if (view.Job.Releases[0].Provider != DownloadProviders.Gallery)
         {
             throw new ApiException(404, $"Job {jobId} is not a gallery download.");
         }
 
-        var download = await Downloader().FindAsync(release.ItemRef, cancellationToken).ConfigureAwait(false);
-        if (download is not { State: GalleryDownloadState.Completed } || !File.Exists(download.ArchivePath))
+        var download = await FindGalleryDownloadAsync(view, cancellationToken).ConfigureAwait(false);
+        if (!IsArchiveReady(download))
         {
             throw new ApiException(404, download?.Error is { } error
                 ? $"The archive of job {jobId} is not ready: {error}"
                 : $"The archive of job {jobId} is not ready yet ({download?.PagesDone ?? 0}/{download?.PagesTotal?.ToString() ?? "?"} pages).");
         }
 
-        return (download.ArchivePath, download.FileName);
+        return (download!.ArchivePath, download.FileName);
     }
+
+    private Task<GalleryDownload?> FindGalleryDownloadAsync(JobView view, CancellationToken cancellationToken)
+    {
+        var release = view.Job.Releases[0];
+        return release.Provider == DownloadProviders.Gallery
+            ? Downloader().FindAsync(release.ItemRef, cancellationToken)
+            : Task.FromResult<GalleryDownload?>(null);
+    }
+
+    private static bool IsArchiveReady(GalleryDownload? download) =>
+        download is { State: GalleryDownloadState.Completed } && File.Exists(download.ArchivePath);
 
     private async Task<IGallerySource> FindAsync(string sourceId, CancellationToken cancellationToken)
     {
@@ -229,29 +232,12 @@ public sealed class GalleryApiService
     /// The source's call within its time. A bot check is waited for only as long as that time allows (the client still
     /// hears about it): one waiting for a person is named by its <c>challengeId</c>.
     /// </summary>
-    private async Task<T> RunAsync<T>(IGallerySource source, Func<CancellationToken, Task<T>> call, CancellationToken cancellationToken)
-    {
-        var timeout = source.Timeout ?? TimeSpan.FromSeconds(Math.Max(1, _searchOptions.CurrentValue.SourceTimeoutSeconds));
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout);
-        using var waits = CallBudget.Within(timeout);
-        try
-        {
-            return await call(deadline.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new ApiException(504, $"{source.Name} did not answer within {timeout.TotalSeconds:0} s.");
-        }
-        catch (SourceException ex)
-        {
-            throw new ApiException(ex.Kind switch { SourceErrorKind.AuthFailed => 401, SourceErrorKind.Challenge => 403, _ => 502 }, $"{source.Name}: {ex.Message}", ex)
-            {
-                ChallengeUrl = ex.Kind == SourceErrorKind.Challenge ? ex.ChallengeUrl : null,
-                ChallengeId = ex.Kind == SourceErrorKind.Challenge && Guid.TryParse(ex.ChallengeId, out var id) ? id : null,
-            };
-        }
-    }
+    private Task<T> RunAsync<T>(IGallerySource source, Func<CancellationToken, Task<T>> call, CancellationToken cancellationToken) =>
+        SourceCallRunner.RunForApiAsync(
+            source,
+            SourceCallRunner.ResolveTimeout(source, _searchOptions.CurrentValue.SourceTimeoutSeconds),
+            call,
+            cancellationToken);
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 }

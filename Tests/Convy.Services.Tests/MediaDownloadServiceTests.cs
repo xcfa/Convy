@@ -1,4 +1,7 @@
+using System.Net;
+using Convy.Services.Captcha;
 using Convy.Services.Downloads;
+using Convy.Services.Extensions;
 using Convy.Services.Jobs;
 using Convy.Services.Media;
 using Convy.Services.Security;
@@ -508,6 +511,106 @@ public class SourceRegistryTests
 
         await stop.CancelAsync();
         await run;
+    }
+
+    [Fact]
+    public async Task UnloadingAnExtensionImmediatelyClearsItsSourcesProvidersAndErrors()
+    {
+        var folder = Directory.CreateTempSubdirectory("convy-registry-").FullName;
+        File.Copy(Extensions.TestExtensionPath, Path.Combine(folder, "Convy.Tests.TestExtension.dll"));
+        File.Copy(Extensions.ContentExtensionPath, Path.Combine(folder, "Convy.Tests.ContentExtension.dll"));
+
+        var web = new FakeSiteHandler();
+        web.Json("http://indexers.test/api/indexers", """[ { "id": 1, "name": "Tracker one" }, { "id": 2, "name": "Tracker two" } ]""");
+
+        var options = new ExtensionsOptions { Path = folder };
+        options.Settings["test-gallery"] = new ExtensionEntryOptions { Values = { ["token"] = "secret" } };
+        options.Settings["test-books"] = new ExtensionEntryOptions { Values = { ["token"] = "secret" } };
+        options.Settings["test-indexers"] = new ExtensionEntryOptions { Values = { ["url"] = "http://indexers.test", ["key"] = "indexer-key" } };
+        options.Settings["test-peers"] = new ExtensionEntryOptions { Values = { ["url"] = "http://peers.test" } };
+
+        using var host = new ExtensionHost(
+            new StaticOptions<ExtensionsOptions>(options), new StaticOptions<CaptchaOptions>(new CaptchaOptions()),
+            _time, NullLoggerFactory.Instance, _ => web, new FakeCaptchaService());
+        host.LoadAll();
+
+        var staticProvider = new StaticProvider(new FakeSource("static:1"));
+        using var registry = Registry(host, staticProvider);
+
+        await registry.RefreshAsync(CancellationToken.None);
+        Assert.True(registry.TryGetSources(out var initial));
+        Assert.Equal(
+            ["static:1", "test-books", "test-gallery", "test-indexers-1", "test-indexers-2", "test-peers"],
+            initial.Select(s => s.Id).Order(StringComparer.Ordinal));
+
+        // Make the extension provider fail so it records a ProviderError while keeping _lastKnown["test-indexers"].
+        _time.Now += TimeSpan.FromMinutes(6);
+        web.Status("http://indexers.test/api/indexers", HttpStatusCode.Unauthorized);
+        await registry.RefreshAsync(CancellationToken.None);
+        Assert.Contains(registry.ProviderErrors, e => e.Provider == "test-indexers" && e.KnownSources == 2);
+
+        // Unloading ContentExtension immediately removes its standalone sources, provider-listed sources, and provider error.
+        Assert.True(host.Unload("Convy.Tests.ContentExtension"));
+        Assert.True(registry.TryGetSources(out var afterContentUnload));
+        Assert.Equal(["static:1", "test-gallery"], afterContentUnload.Select(s => s.Id).Order(StringComparer.Ordinal));
+        Assert.Empty(registry.ProviderErrors);
+
+        // Unloading TestExtension immediately removes its gallery source as well.
+        Assert.True(host.Unload("Convy.Tests.TestExtension"));
+        Assert.True(registry.TryGetSources(out var afterGalleryUnload));
+        Assert.Equal(["static:1"], afterGalleryUnload.Select(s => s.Id));
+
+        // A subsequent refresh (even with static provider failing) does not resurrect any unloaded extension source.
+        _time.Now += TimeSpan.FromMinutes(6);
+        staticProvider.Failure = new HttpRequestException("static down");
+        await registry.RefreshAsync(CancellationToken.None);
+        Assert.True(registry.TryGetSources(out var afterFailingRefresh));
+        Assert.Equal(["static:1"], afterFailingRefresh.Select(s => s.Id));
+    }
+
+    [Fact]
+    public async Task UnloadingDuringAnInFlightRefreshDoesNotBlockOrReintroduceUnloadedSources()
+    {
+        var web = new FakeSiteHandler();
+        var indexersListed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        web.Answer("http://indexers.test/api/indexers", _ =>
+        {
+            indexersListed.TrySetResult();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""[ { "id": 1, "name": "Tracker one" } ]""", System.Text.Encoding.UTF8, "application/json"),
+            };
+        });
+
+        using var host = Extensions.ContentHost(web);
+        var slow = new GatedProvider("slow");
+        using var registry = Registry(host, slow);
+
+        var refresh = registry.RefreshAsync(CancellationToken.None);
+        await indexersListed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitUntil(() => slow.Asked);
+
+        // Unload completes immediately without stalling behind slow's in-flight listing.
+        Assert.True(host.Unload("Convy.Tests.ContentExtension"));
+
+        slow.Answer();
+        await refresh;
+
+        Assert.True(registry.TryGetSources(out var sources));
+        Assert.Equal(["slow:1"], sources.Select(s => s.Id));
+    }
+
+    [Fact]
+    public async Task DisposeUnsubscribesFromExtensionHostUnloaded()
+    {
+        using var host = Extensions.Host(new FakeSiteHandler());
+        var registry = Registry(host);
+
+        await registry.RefreshAsync(CancellationToken.None);
+        registry.Dispose();
+
+        // Unloading after SourceRegistry.Dispose() must not throw or touch the disposed registry.
+        Assert.True(host.Unload("Convy.Tests.TestExtension"));
     }
 
     private static async Task WaitUntil(Func<bool> condition)

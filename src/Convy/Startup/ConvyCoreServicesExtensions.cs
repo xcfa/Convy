@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Net.Http;
 using System.Text.Json.Serialization;
 using Convy.Infrastructure.Helpers;
+using Convy.Middleware;
 using Convy.Services;
 using Convy.Services.External;
 using Convy.Services.Files;
@@ -15,6 +16,7 @@ using Convy.Services.Storage;
 using Convy.Services.Sync;
 using Convy.Services.Tracking;
 using Convy.Services.Webhooks;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -31,6 +33,12 @@ public static class ConvyCoreServicesExtensions
             .AddControllers()
             .AddJsonOptions(options =>
                 options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+
+        services.AddProblemDetails();
+        services.AddConvyOpenApi();
+
+        services.Configure<ForwardedHeadersOptions>(options =>
+            ForwardedHeadersConfigurator.Configure(options, configuration));
 
         services
             .AddOptions<UserSettings>()

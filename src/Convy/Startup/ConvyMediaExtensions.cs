@@ -38,11 +38,11 @@ public static class ConvyMediaExtensions
         // /api/captcha relays its API to Convy's clients (Shizuka) with Convy's key.
         services.AddOptions<CaptchaOptions>().Bind(configuration.GetSection(CaptchaOptions.SectionName));
         services.AddSingleton<CaptchaRelay>();
-        // The UI's tab passes the checks of the extensions' domains (they load once, at the start).
+        // The UI's tab passes the checks of the extensions' domains and reconnects if loaded extensions change them.
         services.AddSingleton(sp => new CaptchaWindowRelay(
             sp.GetRequiredService<CaptchaRelay>(),
             sp.GetRequiredService<IOptionsMonitor<CaptchaOptions>>(),
-            () => sp.GetRequiredService<ExtensionHost>().Domains,
+            sp.GetRequiredService<ExtensionHost>(),
             sp.GetRequiredService<ILogger<CaptchaWindowRelay>>()));
 
         // Source extensions (/data/extensions): Shizuka's packages, each in its own load context; their sources that

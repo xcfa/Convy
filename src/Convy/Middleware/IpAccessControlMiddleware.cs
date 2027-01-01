@@ -23,7 +23,10 @@ public sealed class IpAccessControlMiddleware
     {
         if (!_validator.IsAllowed(context.Connection.RemoteIpAddress))
         {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await ProblemDetailsWriter.WriteAsync(
+                context,
+                StatusCodes.Status403Forbidden,
+                "Access denied for client IP address.").ConfigureAwait(false);
             return;
         }
 

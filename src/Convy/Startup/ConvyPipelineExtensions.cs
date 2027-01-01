@@ -56,19 +56,24 @@ public static class ConvyPipelineExtensions
 
     public static WebApplication UseConvyPipeline(this WebApplication app)
     {
+        // Resolve client IP / scheme from X-Forwarded-For / X-Forwarded-Proto only for configured
+        // trusted proxies, before the IP allow-list checks RemoteIpAddress.
+        app.UseForwardedHeaders();
+
         // Reject clients outside the configured IP allow-list before anything else.
         app.UseMiddleware<IpAccessControlMiddleware>();
 
         if (app.Environment.IsDevelopment())
         {
-            // Serve the OpenAPI JSON (Microsoft.AspNetCore.OpenApi) at /openapi/v1.json …
+            // Serve the OpenAPI JSON (Microsoft.AspNetCore.OpenApi) at /openapi/v1.json and /openapi/ui.json …
             app.MapOpenApi();
 
-            // … and an interactive Swagger UI over it at /swagger.
+            // … and an interactive Swagger UI over them at /swagger.
             app.UseSwaggerUI(options =>
             {
                 // WHERE the UI loads the spec from (the JSON document), NOT the UI route.
                 options.SwaggerEndpoint("/openapi/v1.json", "Convy API v1");
+                options.SwaggerEndpoint("/openapi/ui.json", "Convy UI API");
                 // WHERE the UI page itself lives → /swagger.
                 options.RoutePrefix = "swagger";
             });
@@ -87,6 +92,9 @@ public static class ConvyPipelineExtensions
 
         // The sockets of the relay of checks (a solver's registration, the page of a check).
         app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30) });
+
+        // Enforce MCP__APIKEY on /mcp, /api/v1/sources, /api/v1/jobs, and /api/captcha.
+        app.UseConvyApiKey();
 
         app.MapControllers();
         app.MapConvyUi();
