@@ -29,12 +29,12 @@ expression
     ;
 
 predicate
-    : property comparator value                      # ComparisonPredicate
-    | property DOT CONTAINS LPAREN value RPAREN      # ContainsPredicate
+    : property comparator value                         # ComparisonPredicate
+    | property DOT IDENTIFIER LPAREN value RPAREN       # MethodPredicate
     ;
 
 property
-    : IDENTIFIER
+    : IDENTIFIER (DOT IDENTIFIER)?
     ;
 
 comparator
@@ -64,7 +64,8 @@ RPAREN   : ')' ;
 DOT      : '.' ;
 
 // Keywords must precede IDENTIFIER so they are not swallowed by it.
-CONTAINS : 'Contains' ;
+// Method names (Contains, StartsWith, EndsWith, Matches) are intentionally parsed
+// contextually as IDENTIFIER so they remain valid bareword values and Meta.<key> names.
 BOOL     : 'true' | 'false' ;
 
 NUMBER   : '-'? [0-9]+ ('.' [0-9]+)? ;

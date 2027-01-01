@@ -415,4 +415,35 @@ public sealed class SearchServiceTests : IDisposable
         public Task SaveListingAsync(string resultId, FileListing listing, DateTimeOffset expiresAt, CancellationToken ct) => inner.SaveListingAsync(resultId, listing, expiresAt, ct);
         public Task PurgeExpiredAsync(CancellationToken ct) => inner.PurgeExpiredAsync(ct);
     }
+
+    [Fact]
+    public async Task SearchPersistsContentPropertiesInCache()
+    {
+        _a.Results["q"] =
+        [
+            new ContentInfo
+            {
+                ContentId = "c_meta",
+                Title = "Gallery With Metadata",
+                DedupKey = "meta-key",
+                Properties = new Dictionary<string, string>
+                {
+                    ["language"] = "en",
+                    ["tags"] = "full color, english",
+                    ["custom"] = "value",
+                },
+            },
+        ];
+
+        var service = Create("prowlarr:1");
+        var response = await service.StartAsync("music", ["q"], null, cancellationToken: CancellationToken.None);
+
+        var shown = Assert.Single(response.Results);
+        var cached = await _cache.GetResultAsync(shown.Id, CancellationToken.None);
+        Assert.NotNull(cached);
+        Assert.NotNull(cached!.Properties);
+        Assert.Equal("en", cached.Properties!["language"]);
+        Assert.Equal("full color, english", cached.Properties["tags"]);
+        Assert.Equal("value", cached.Properties["custom"]);
+    }
 }

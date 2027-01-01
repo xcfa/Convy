@@ -40,6 +40,9 @@ public sealed record StartJobRequest
 
     /// <summary>What an agent should do with the files after the download; see <see cref="JobRecord.Instruction"/>.</summary>
     public string? Instruction { get; init; }
+
+    /// <summary>Source metadata carried from the release for routing rules; <c>null</c> when none.</summary>
+    public IReadOnlyDictionary<string, string>? Metadata { get; init; }
 }
 
 /// <summary>A release that was added to its downloader, with the placement expected at that moment.</summary>
@@ -499,7 +502,7 @@ public sealed class JobService
         // Forecast the placement with the item as the downloader reports it now, so the job
         // (and its first status event) already carries the expected rule and path.
         var item = await TryGetItemAsync(downloader, itemRef, cancellationToken).ConfigureAwait(false);
-        var properties = item is null ? release.Preliminary : RuleInputs.For(item, request.ClientCategory);
+        var properties = item is null ? release.Preliminary : RuleInputs.For(item, request.ClientCategory, request.Metadata, request.SourceId);
         var savePath = item?.SavePath is { Length: > 0 } itemPath ? itemPath : release.DownloadDirectory;
         var rule = rules.ResolveRule(properties);
         var expected = PlacementPlanner.ResolveTarget(rule, release.Subpath, savePath ?? string.Empty);
@@ -523,6 +526,9 @@ public sealed class JobService
             SourceId = request.SourceId,
             OriginUrl = request.OriginUrl,
             OriginQuery = request.OriginQuery,
+            Metadata = request.Metadata is { Count: > 0 }
+                ? new Dictionary<string, string>(request.Metadata, StringComparer.Ordinal)
+                : null,
             Instruction = request.Instruction,
             // Forecast like Rule and TargetPath, so the job's events say from the start that it
             // is to be handed off; evaluated again when the files are placed.
@@ -685,6 +691,7 @@ public sealed class JobService
             properties["Size"] = (double)size;
         }
 
+        RuleInputs.ApplyMetadata(properties, request.Metadata, request.SourceId);
         return properties;
     }
 

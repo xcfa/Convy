@@ -44,6 +44,9 @@ public sealed record JobRecord
     /// <summary>The query variant that found the release.</summary>
     public string? OriginQuery { get; init; }
 
+    /// <summary>Source metadata carried from the release for routing rules; <c>null</c> when none.</summary>
+    public IReadOnlyDictionary<string, string>? Metadata { get; init; }
+
     /// <summary>Where the release comes from, or <c>null</c> when nothing is known.</summary>
     public JobOrigin? Origin => JobOrigin.From(SourceId, OriginUrl, OriginQuery);
 

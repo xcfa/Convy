@@ -279,6 +279,48 @@ public sealed class MediaDownloadServiceTests : IDisposable
         Assert.Contains(message, ex.Message);
         Assert.Empty(_downloader.Added);
     }
+
+    [Fact]
+    public async Task DownloadForwardsCachedPropertiesToJobMetadata()
+    {
+        var cached = new CachedResult
+        {
+            Id = "r_meta",
+            SearchId = "s_1",
+            Protocol = Protocol.Torrent,
+            Title = "Annotated Album",
+            SizeBytes = 1234,
+            FileCount = 1,
+            Availability = new Availability { Seeders = 5 },
+            Sources = ["prowlarr:1"],
+            MatchedQueries = ["annotated"],
+            DedupKey = "meta-hash",
+            SourceId = "prowlarr:1",
+            ContentId = "c_meta",
+            Properties = new Dictionary<string, string>
+            {
+                ["language"] = "en",
+                ["tags"] = "full color, lossless",
+                ["rating"] = "4.6",
+            },
+            ExpiresAt = _time.Now + TimeSpan.FromHours(1),
+        };
+        await _cache.SaveResultsAsync([cached], CancellationToken.None);
+        _source.PayloadFor = _ => new TorrentPayload("meta-hash", "magnet:?xt=urn:btih:meta-hash", null);
+
+        var restored = await _cache.GetResultAsync("r_meta", CancellationToken.None);
+        Assert.NotNull(restored?.Properties);
+        Assert.Equal("en", restored!.Properties!["language"]);
+
+        var response = await _service.DownloadAsync("music", [new DownloadRelease("r_meta")], null, CancellationToken.None);
+        Assert.Equal("j_1", response.JobId);
+
+        var stored = Assert.Single(await new EfJobStore(_db).GetGroupAsync(1, CancellationToken.None));
+        Assert.NotNull(stored.Metadata);
+        Assert.Equal("en", stored.Metadata!["language"]);
+        Assert.Equal("full color, lossless", stored.Metadata["tags"]);
+        Assert.Equal("4.6", stored.Metadata["rating"]);
+    }
 }
 
 public class CategoryCatalogTests

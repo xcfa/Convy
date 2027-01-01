@@ -408,6 +408,41 @@ public sealed class JobServiceTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.GetAsync(started.Job.JobId, callerCts.Token));
     }
 
+    [Fact]
+    public async Task MetadataPersistsAndDrivesForecastRule()
+    {
+        _rules.Yaml = """
+            rules:
+              - name: curated
+                condition: "SourceId == \"e-hentai\" && Language == \"en\" && Rating >= 4.5 && Meta.scanGroup.StartsWith(\"Team\")"
+                path: /data/media/curated
+              - name: movies
+                condition: "Category == Movies"
+                path: /data/media/movies
+            """;
+
+        var metadata = new Dictionary<string, string>
+        {
+            ["language"] = "en",
+            ["rating"] = "4.8",
+            ["scanGroup"] = "Team Alpha",
+        };
+
+        var started = await _service.StartAsync(
+            Request() with { SourceId = "e-hentai", Metadata = metadata },
+            CancellationToken.None);
+
+        Assert.Equal("curated", started.Rule);
+        Assert.Equal(Path.Combine("/data/media/curated", "Movie (2019)"), started.ExpectedPath);
+
+        var reloaded = await _store.GetAsync(started.Job.Releases[0].Id, CancellationToken.None);
+        Assert.NotNull(reloaded);
+        Assert.NotNull(reloaded!.Metadata);
+        Assert.Equal("en", reloaded.Metadata!["language"]);
+        Assert.Equal("4.8", reloaded.Metadata["rating"]);
+        Assert.Equal("Team Alpha", reloaded.Metadata["scanGroup"]);
+    }
+
     private sealed class HangingDownloader(string provider, Protocol protocol) : IDownloader
     {
         private int _callsAfterHang;
