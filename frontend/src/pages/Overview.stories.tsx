@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { mock } from "../mocks/browser";
 import { secondsAgo } from "../mocks/data";
-import { failing, pendingStream } from "../mocks/handlers";
+import { failingStream, pendingStream } from "../mocks/handlers";
 import { inContent } from "../mocks/InContent";
 import { Overview } from "./Overview";
 
@@ -29,7 +29,7 @@ export const Empty: Story = {
   }),
 };
 
-export const Error: Story = { parameters: mock({ handlers: [failing(path, "The database is locked.")] }) };
+export const Error: Story = { parameters: mock({ handlers: [failingStream(path)] }) };
 
 export const FailedSync: Story = {
   name: "Failed sync",

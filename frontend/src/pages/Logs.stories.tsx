@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { mock } from "../mocks/browser";
-import { failing, pendingStream } from "../mocks/handlers";
+import { failingStream, pendingStream } from "../mocks/handlers";
 import { inContent } from "../mocks/InContent";
 import { Logs } from "./Logs";
 
@@ -28,4 +28,4 @@ export const Empty: Story = {
   }),
 };
 
-export const Error: Story = { parameters: mock({ handlers: [failing(path, "The log is not available.")] }) };
+export const Error: Story = { parameters: mock({ handlers: [failingStream(path)] }) };

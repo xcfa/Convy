@@ -200,9 +200,14 @@ function emitLog(level: LogEntry["level"], category: string, message: string, jo
   }
 }
 
-/** A failing endpoint, for the error stories. Stays in force: the pages poll. */
+/** A failing endpoint, for the error stories (stays in force across retries and polls). */
 export function failing(path: string, error: string, status = 500) {
   return http.get(path, () => refuse(error, status));
+}
+
+/** A failing SSE endpoint (HTTP 500), for error stories; EventSource does not expose response bodies. */
+export function failingStream(path: string, status = 500) {
+  return http.get(path, () => new HttpResponse(null, { status }));
 }
 
 /** An endpoint that never answers, for the loading stories. */

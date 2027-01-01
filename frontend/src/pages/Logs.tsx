@@ -61,6 +61,7 @@ export function Logs({ job }: { job: string }) {
     if (!changed) return;
 
     lastSeq.current = 0;
+    setResume({ key: filterKey, after: 0 });
     setEntries([]);
     setFetchError(undefined);
     setLoaded(false);
