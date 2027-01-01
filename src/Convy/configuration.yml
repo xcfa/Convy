@@ -6,13 +6,17 @@
 #
 # Webhooks. Each one subscribes to events (default: linked only):
 #   linked        once per sync cycle (batch) after linking finishes, JSON body
-#                 { "linked": [ ... ], "errors": [ ... ] }. Item properties for params:
-#                 hash, name, category, savePath, targetPath, size, state, tags,
-#                 plus job_id and provider for items of agent jobs.
+#                 { "event": "linked", "linked": [ ... ], "errors": [ ... ] }.
+#                 Item properties for params: hash, name, category, savePath,
+#                 targetPath, size, state, tags, plus job_id and provider for
+#                 items of agent jobs.
 #   job_status    one POST per job status change (see README for the body).
 #   source_error  one POST when a source turns auth_failed or error:
 #                 { "event", "source", "status", "message" }.
-# job_status and source_error are retried up to 5 times with a growing delay.
+# All webhook events (linked, job_status, source_error) are persisted to the SQLite
+# WebhookOutbox table and delivered by isolated per-webhook FIFO workers with
+# exponential backoff retries, surviving restarts without blocking sync cycles.
+# Invalid headers in this file are stripped on load/reload with an error log.
 #
 # When params are omitted, all properties are sent. For job_status/source_error,
 # params pick fields of the event body.
@@ -247,3 +251,12 @@ serilog:
 #     headers:                   # sent with every request; values are kept secret in the UI
 #       - name: Authorization
 #         value: Bearer change-me  # or a Docker secret: Webhooks__2__headers__0__value
+#
+# Delivery settings for the persistent SQLite webhook outbox (hot-reloaded).
+# All values are optional; the defaults are shown.
+# webhookDelivery:
+#   max_retries: 5               # retries after a failed delivery (0 = no retries)
+#   first_retry_delay_sec: 2     # delay before the first retry; doubles each retry
+#   max_retry_delay_sec: 300     # upper bound for exponential backoff delay
+#   poll_interval_sec: 5         # fallback scan interval for pending outbox rows
+#   retention_days: 7            # days to keep delivered/failed/cancelled outbox rows

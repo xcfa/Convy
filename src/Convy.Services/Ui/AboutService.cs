@@ -116,7 +116,7 @@ public sealed class AboutService
     public static readonly IReadOnlyList<string> Sections =
     [
         "ConnectionStrings", "Convy", "Sync", "QBitTorrent", "UserSettings", "Extensions", "Gallery", "Captcha", "Slskd", "Opds", "Mcp", "Ui",
-        "Categories", "Search", "Files", "Jobs", "Webhooks", "IpAccessControl", "TorrentMetadata", "Serilog",
+        "Categories", "Search", "Files", "Jobs", "Webhooks", "WebhookDelivery", "IpAccessControl", "TorrentMetadata", "Serilog",
     ];
 
     private readonly IConfigurationInspector _configuration;
