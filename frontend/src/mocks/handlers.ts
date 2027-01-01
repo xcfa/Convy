@@ -23,7 +23,7 @@ import { installedExtension, type MockTable } from "./data";
 import { addLog, store } from "./store";
 
 const levels: Level[] = ["Verbose", "Debug", "Information", "Warning", "Error", "Fatal"];
-const finished = new Set(["placing", "completed", "failed", "cancelled"]);
+const finished = new Set(["completed", "failed", "processing_failed", "cancelled"]);
 
 const webhookEvents: WebhookEvent[] = ["linked", "job_status", "source_error"];
 const webhookFields: Record<WebhookEvent, string[]> = {
@@ -158,6 +158,7 @@ export const httpHandlers = [
     const job = store.data.jobs.find((j) => j.job_id === id);
     if (!job) return refuse(`Job ${id} does not exist.`);
     if (finished.has(job.status)) return refuse(`Job ${id} is already ${job.status}.`);
+    const wasPostProcessing = job.status === "handed_off" || job.status === "processing";
     job.status = "cancelled";
     job.speed_bytes_per_sec = null;
     for (const release of job.releases ?? []) {
@@ -167,7 +168,9 @@ export const httpHandlers = [
     return HttpResponse.json({
       job_id: id,
       status: job.status,
-      note: "The download was stopped; downloaded data and created links are kept.",
+      note: wasPostProcessing
+        ? "Post-processing was cancelled and the staging folder was cleaned up; the seeding download was left untouched."
+        : "The download was stopped; downloaded data and created links are kept.",
     });
   }),
 

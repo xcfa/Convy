@@ -28,8 +28,9 @@ public sealed class StorageLayoutStatus
 }
 
 /// <summary>
-/// Hard links cannot cross mounts, so every rule path (and <c>jobs.processing_path</c>) must
-/// live on the same mount as the download directories of every downloader. Run whenever the
+/// Hard links cannot cross mounts, so every rule path must live on the same mount as the download
+/// directories of every downloader. <c>jobs.processing_path</c> uses CoW reflinks with copy
+/// fallback, so it is checked for visibility without requiring the same mount. Run whenever the
 /// rules are (re)loaded; problems are logged as errors and exposed through <c>/health</c>.
 /// </summary>
 public sealed class StorageLayoutValidator
@@ -66,7 +67,7 @@ public sealed class StorageLayoutValidator
         var problems = new List<string>();
         var notChecked = new List<string>();
 
-        // Everything files are linked into: the rule paths, and the folder of jobs handed off for processing.
+        // Everything files are hard-linked into: the rule paths.
         var targets = new List<(string What, string? Mount)>();
         foreach (var rule in rules.Mappings.Rules)
         {
@@ -74,10 +75,17 @@ public sealed class StorageLayoutValidator
             targets.Add(($"Rule '{rule.Name ?? rule.RawCondition}' path '{rule.OutputPath}'", mount));
         }
 
+        // jobs.processing_path uses CoW reflinks with copy fallback, so a separate mount is valid;
+        // only verify that the directory is visible inside Convy.
         if (_jobOptions.CurrentValue.ProcessingPath is { } processingPath && !string.IsNullOrWhiteSpace(processingPath))
         {
-            var mount = await _fileSystem.GetMountIdAsync(processingPath.Trim(), cancellationToken).ConfigureAwait(false);
-            targets.Add(($"jobs.processing_path '{processingPath.Trim()}'", mount));
+            var trimmed = processingPath.Trim();
+            if (!_fileSystem.DirectoryExists(trimmed))
+            {
+                problems.Add(
+                    $"jobs.processing_path '{trimmed}' is not visible inside Convy; " +
+                    "create or mount it at that path.");
+            }
         }
 
         foreach (var downloader in _downloaders.All)

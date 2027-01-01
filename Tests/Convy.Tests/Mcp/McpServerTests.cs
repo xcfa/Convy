@@ -115,7 +115,9 @@ public sealed class McpServerTests : IAsyncLifetime
         builder.Services.AddSingleton<IJobStore, EfJobStore>();
         builder.Services.AddSingleton<IJobEvents, NoOpJobEvents>();
         builder.Services.AddSingleton<JobTransitions>();
-        builder.Services.AddSingleton<IFileSystemInspector, StubFileSystemInspector>();
+        builder.Services.AddSingleton<StubFileSystemInspector>();
+        builder.Services.AddSingleton<IFileSystemInspector>(sp => sp.GetRequiredService<StubFileSystemInspector>());
+        builder.Services.AddSingleton<IFileLinker>(sp => sp.GetRequiredService<StubFileSystemInspector>());
         builder.Services.AddOptions<JobOptions>().Bind(builder.Configuration.GetSection(JobOptions.SectionName));
         builder.Services.AddSingleton<JobService>();
 
@@ -190,6 +192,10 @@ public sealed class McpServerTests : IAsyncLifetime
             ["get_sources"] = (true, true, false, false),
             ["get_jobs"] = (true, true, false, false),
             ["get_job"] = (true, true, false, false),
+            ["get_pending_jobs"] = (true, true, false, false),
+            ["claim_job"] = (false, false, false, false),
+            ["complete_job"] = (false, false, false, false),
+            ["fail_job"] = (false, false, false, false),
             ["list_files"] = (true, true, false, true),
             ["search"] = (true, false, false, true),
             ["search_next"] = (true, false, false, true),
@@ -305,6 +311,88 @@ public sealed class McpServerTests : IAsyncLifetime
         Assert.NotEqual(true, getJobResult.IsError);
         Assert.Equal(jobId, getJobResult.StructuredContent!.Value.GetProperty("job_id").GetString());
         Assert.Equal("movies", getJobResult.StructuredContent.Value.GetProperty("category").GetString());
+    }
+
+    [Fact]
+    public async Task PostProcessingMcpToolsDriveClosedLoopAndReturnStructuredErrors()
+    {
+        var jobStore = _app.Services.GetRequiredService<IJobStore>();
+        var now = DateTimeOffset.UtcNow;
+        var seeded = await jobStore.CreateAsync(new JobRecord
+        {
+            Id = 0,
+            Provider = DownloadProviders.QBittorrent,
+            ItemRef = "mcp-pp-hash",
+            Category = "movies",
+            Title = "Handed Off Film",
+            Status = JobStatus.HandedOff,
+            Rule = "movies",
+            Instruction = "Transcode subtitles.",
+            TargetPath = "/data/processing/j_seed",
+            Destination = "/data/media/movies/Handed Off Film",
+            LastProgressAt = now,
+            CreatedAt = now,
+            UpdatedAt = now,
+        }, CancellationToken.None);
+
+        await using var client = await CreateClientAsync();
+
+        // get_pending_jobs lists handed_off job
+        var pending = await client.CallToolAsync("get_pending_jobs", new Dictionary<string, object?>());
+        Assert.NotEqual(true, pending.IsError);
+        var jobs = pending.StructuredContent!.Value.GetProperty("jobs").EnumerateArray().ToList();
+        Assert.Contains(jobs, j => j.GetProperty("job_id").GetString() == seeded.JobId);
+
+        // claim_job -> processing
+        var claimed = await client.CallToolAsync("claim_job", new Dictionary<string, object?> { ["job_id"] = seeded.JobId });
+        Assert.NotEqual(true, claimed.IsError);
+        Assert.Equal("processing", claimed.StructuredContent!.Value.GetProperty("status").GetString());
+
+        // second claim without force -> invalid_state error
+        var duplicate = await client.CallToolAsync("claim_job", new Dictionary<string, object?> { ["job_id"] = seeded.JobId });
+        Assert.Equal(true, duplicate.IsError);
+        Assert.Equal("invalid_state", duplicate.StructuredContent!.Value.GetProperty("code").GetString());
+
+        // fail_job -> processing_failed
+        var failed = await client.CallToolAsync("fail_job", new Dictionary<string, object?>
+        {
+            ["job_id"] = seeded.JobId,
+            ["error"] = "subtitle tool failed",
+        });
+        Assert.NotEqual(true, failed.IsError);
+        Assert.Equal("processing_failed", failed.StructuredContent!.Value.GetProperty("job").GetProperty("status").GetString());
+        Assert.False(failed.StructuredContent.Value.GetProperty("cleaned_up").GetBoolean());
+
+        // re-claim processing_failed -> processing, then complete_job -> completed
+        var reclaimed = await client.CallToolAsync("claim_job", new Dictionary<string, object?> { ["job_id"] = seeded.JobId });
+        Assert.NotEqual(true, reclaimed.IsError);
+        Assert.Equal("processing", reclaimed.StructuredContent!.Value.GetProperty("status").GetString());
+
+        var completed = await client.CallToolAsync("complete_job", new Dictionary<string, object?> { ["job_id"] = seeded.JobId });
+        Assert.NotEqual(true, completed.IsError);
+        Assert.Equal("completed", completed.StructuredContent!.Value.GetProperty("job").GetProperty("status").GetString());
+        Assert.Equal("/data/media/movies/Handed Off Film", completed.StructuredContent.Value.GetProperty("job").GetProperty("path").GetString());
+
+        // cancel_job on a handed_off job returns the post-processing cancellation note
+        var handedOff2 = await jobStore.CreateAsync(new JobRecord
+        {
+            Id = 0,
+            Provider = DownloadProviders.QBittorrent,
+            ItemRef = "mcp-pp-cancel",
+            Category = "movies",
+            Title = "Cancelable Handed Off",
+            Status = JobStatus.HandedOff,
+            Instruction = "Do something.",
+            TargetPath = "/data/processing/j_cancel",
+            LastProgressAt = now,
+            CreatedAt = now,
+            UpdatedAt = now,
+        }, CancellationToken.None);
+
+        var cancelled = await client.CallToolAsync("cancel_job", new Dictionary<string, object?> { ["job_id"] = handedOff2.JobId });
+        Assert.NotEqual(true, cancelled.IsError);
+        Assert.Equal("cancelled", cancelled.StructuredContent!.Value.GetProperty("status").GetString());
+        Assert.Contains("seeding download was left untouched", cancelled.StructuredContent.Value.GetProperty("note").GetString());
     }
 
     [Fact]
@@ -678,12 +766,17 @@ public sealed class McpServerTests : IAsyncLifetime
         public Task PublishAsync(JobStatusChange change, CancellationToken ct) => Task.CompletedTask;
     }
 
-    private sealed class StubFileSystemInspector : IFileSystemInspector
+    private sealed class StubFileSystemInspector : IFileSystemInspector, IFileLinker
     {
         public string GetRealPath(string path) => path.Replace('\\', '/');
         public Task<string?> GetMountIdAsync(string path, CancellationToken cancellationToken) => Task.FromResult<string?>("dev1");
         public long? GetAvailableFreeSpace(string path) => 100L * 1024 * 1024 * 1024;
         public bool DirectoryExists(string path) => true;
+        public bool Exists(string path) => false;
+        public void Link(string source, string destination) { }
+        public void CloneOrCopy(string source, string destination) { }
+        public void DeleteDirectory(string path) { }
+        public bool IsSameFile(string source, string destination) => false;
     }
 
     [Fact]

@@ -1,6 +1,6 @@
 ---
 name: convy
-description: Find and download movies, series, music, books and other media through the Convy MCP server (tools get_categories, get_sources, search, search_next, list_files, download, get_jobs, get_job, cancel_job; resources convy://categories, convy://sources, convy://rules, convy://jobs/{id}; prompts convy_media_guide, convy_release_selection). Use whenever the user asks to find, download or check on media, or mentions Convy, trackers, torrents or Soulseek.
+description: Find and download movies, series, music, books and other media through the Convy MCP server (tools get_categories, get_sources, search, search_next, list_files, download, get_jobs, get_job, get_pending_jobs, claim_job, complete_job, fail_job, cancel_job; resources convy://categories, convy://sources, convy://rules, convy://jobs/{id}; prompts convy_media_guide, convy_release_selection). Use whenever the user asks to find, download or check on media, post-process handed-off jobs, or mentions Convy, trackers, torrents or Soulseek.
 ---
 
 # Convy: finding and downloading media
@@ -108,12 +108,38 @@ A pattern matching no file fails with `file_selection_empty` — verify names wi
 | `downloading` | In progress | Report `progress` and speed |
 | `stalled` | No progress for a while (no seeds, peer offline) | Offer to wait, pick another result, or cancel |
 | `placing` | Downloaded, waiting for placement | Normal; takes up to one sync cycle |
-| `completed` | Placed at `path` (or, with `instruction`, handed off at `path` for `destination`) | Done, or note processing follows |
+| `handed_off` | Downloaded and staged at `path` waiting for a post-processing agent | Claim with `claim_job` (or tell the user it awaits processing into `destination`) |
+| `processing` | Claimed by an agent for post-processing | Wait for completion, or re-claim with `claim_job(job_id, force: true)` if stuck |
+| `completed` | Placed at `path` (or post-processing completed) | Done |
 | `failed` | Client error, peer refusal, placement failed | Quote `error`; offer another result |
+| `processing_failed` | Post-processing failed (`error` explains why) | Quote `error`; retry with `claim_job` if staged files remain |
 | `cancelled` | Cancelled by `cancel_job` | — |
 
 Multi-release jobs list per-release states under `releases`. Call `cancel_job` only when the
-user asks; it stops unfinished releases and keeps downloaded data and created links.
+user asks; for active downloads it stops unfinished releases and keeps downloaded data and
+created links, and for `handed_off` / `processing` jobs it cancels post-processing and cleans
+up the staging folder without touching seeding files.
+
+## Post-processing
+
+Jobs with an `instruction` (from `download` or a matching rule) are isolated in
+`<processing_path>/<job_id>/` (or `<processing_path>/<job_id>/<release_id>/` for multi-release
+jobs) via copy-on-write reflinks (`FICLONE` on Btrfs/XFS) with automatic fallback to copies, so
+seeding files are never modified in place when the agent edits staged files.
+
+Processing agents drive the closed-loop lifecycle via MCP tools (or the matching REST API under
+`/api/jobs`):
+
+1. `get_pending_jobs(limit?)` — list `handed_off` jobs with their `instruction`, staged `path`,
+   and `destination`.
+2. `claim_job(job_id, force?)` — atomically transition `handed_off` (or `processing_failed`, or
+   `processing` with `force: true`) to `processing`.
+3. Process the files at `path` and place outputs into `destination` (or another final path).
+4. `complete_job(job_id, cleanup?, path?)` — transition `processing` (or `handed_off`) to
+   `completed`, record `path` (defaulting to `destination`), and clean up the staging folder
+   (`cleanup` defaults to `true` when `destination` or `path` is set, and `false` otherwise).
+5. `fail_job(job_id, error, cleanup?)` — transition `processing` (or `handed_off`) to
+   `processing_failed` with `error` (`cleanup` defaults to `false` so the job can be re-claimed).
 
 ## Errors
 
@@ -132,7 +158,7 @@ Branch on `code` instead of parsing text:
 | `invalid_subpath` | Subpath violates rules; fix it and retry |
 | `unknown_category` / `invalid_argument` | Fix input parameters (`details.available` lists valid categories) |
 | `search_busy` | Concurrent `search_next` advanced the cursor; retry `search_next` |
-| `invalid_state` | Job is already terminal (cannot be cancelled) |
+| `invalid_state` | Job is in an invalid status for the operation (e.g. already terminal, already claimed, or raced with another caller) |
 | `source_timeout` / `source_error` / `downloader_error` | Upstream source or downloader failure; report `message` and offer alternatives |
 | `internal_error` | Unexpected server error; report and check Convy logs |
 
