@@ -7,6 +7,7 @@ using Convy.Ui;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Serilog;
 
 namespace Convy;
@@ -16,9 +17,11 @@ public class Program
     public static async Task Main(string[] args)
     {
         // Capture failures during host construction until the full logger is built.
+        // CreateLogger() (instead of CreateBootstrapLogger()) avoids freezing a shared
+        // ReloadableLogger when multiple WebApplicationFactory<Program> hosts run in parallel.
         Log.Logger = new LoggerConfiguration()
             .WriteTo.Console(outputTemplate: ConvyConfigurationExtensions.ConsoleOutputTemplate)
-            .CreateBootstrapLogger();
+            .CreateLogger();
 
         var builder = WebApplication.CreateBuilder(args);
 
@@ -47,9 +50,15 @@ public class Program
         await app.InitializeConvyAsync(dbConfigSource);
         app.UseConvyPipeline();
 
+        var hostAborted = false;
         try
         {
             await app.RunAsync();
+        }
+        catch (HostAbortedException)
+        {
+            hostAborted = true;
+            throw;
         }
         catch (Exception ex)
         {
@@ -58,7 +67,10 @@ public class Program
         }
         finally
         {
-            await Log.CloseAndFlushAsync();
+            if (!hostAborted)
+            {
+                await Log.CloseAndFlushAsync();
+            }
         }
     }
 }
