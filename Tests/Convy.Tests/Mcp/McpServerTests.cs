@@ -342,6 +342,13 @@ public sealed class McpServerTests : IAsyncLifetime
 
         Assert.True(emptyReleases.IsError);
         Assert.Equal("invalid_argument", emptyReleases.StructuredContent!.Value.GetProperty("code").GetString());
+
+        var nullReleaseEntry = await client.CallToolAsync(
+            "download",
+            new Dictionary<string, object?> { ["category"] = "movies", ["releases"] = new object?[] { null } });
+
+        Assert.True(nullReleaseEntry.IsError);
+        Assert.Equal("invalid_argument", nullReleaseEntry.StructuredContent!.Value.GetProperty("code").GetString());
     }
 
     [Fact]

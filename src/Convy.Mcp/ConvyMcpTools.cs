@@ -147,7 +147,7 @@ public sealed class ConvyMcpTools
                      "its own instruction. Leave it out for a plain download.")] string? instruction = null,
         CancellationToken cancellationToken = default) =>
         _run.Run("download", () => _downloads.DownloadAsync(
-            category, releases?.Select(r => r.ToRelease()).ToList(), instruction, cancellationToken));
+            category, releases?.Select(r => r is null ? null! : r.ToRelease()).ToList(), instruction, cancellationToken));
 
     [McpServerTool(
         Name = "get_jobs",

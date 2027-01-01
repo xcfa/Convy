@@ -334,6 +334,8 @@ public sealed class SearchService
         var ranked = merged.Values
             .OrderBy(c => c.Priority)
             .ThenByDescending(c => Rank(c.Availability))
+            .ThenBy(c => c.Title, StringComparer.Ordinal)
+            .ThenBy(c => c.Key, StringComparer.Ordinal)
             .Select(c => c.ToResult(session.Id, expiresAt))
             .ToList();
 
@@ -520,7 +522,7 @@ public sealed class SearchService
             .OrderBy(MinPriority)
             .ThenByDescending(r => Rank(r.Availability))
             .ThenBy(r => r.Title, StringComparer.Ordinal)
-            .ThenBy(r => r.Id, StringComparer.Ordinal)
+            .ThenBy(r => r.DedupKey, StringComparer.Ordinal)
             .ToList();
     }
 
@@ -627,6 +629,7 @@ public sealed class SearchService
         }
 
         public string Key { get; }
+        public string Title => _content.Title;
         public int Priority { get; }
         public Availability Availability { get; private set; }
 

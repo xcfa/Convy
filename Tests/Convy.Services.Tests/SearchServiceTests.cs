@@ -188,6 +188,35 @@ public sealed class SearchServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task PaginatesTiedAndNullAvailabilityResultsWithoutDuplicatesOrGaps()
+    {
+        _options.BatchSize = 1;
+        _options.MaxResults = 10;
+        _a.Results["q"] =
+        [
+            new ContentInfo { ContentId = "1", Title = "Zeta", DedupKey = "k:z", Availability = new Availability() },
+            new ContentInfo { ContentId = "2", Title = "Alpha", DedupKey = "k:a", Availability = new Availability() },
+            new ContentInfo { ContentId = "3", Title = "Middle", DedupKey = "k:m", Availability = new Availability() },
+            new ContentInfo { ContentId = "4", Title = "Beta", DedupKey = "k:b", Availability = new Availability() },
+        ];
+
+        var service = Create("prowlarr:1");
+        var seen = new List<string>();
+
+        var page = await service.StartAsync("music", ["q"], null, limit: 1, cancellationToken: CancellationToken.None);
+        seen.AddRange(page.Results.Select(r => r.Title));
+
+        while (page.NextOffset is { } nextOffset)
+        {
+            page = await service.NextAsync(page.SearchId, offset: nextOffset, limit: 1, cancellationToken: CancellationToken.None);
+            seen.AddRange(page.Results.Select(r => r.Title));
+        }
+
+        Assert.Equal(["Alpha", "Beta", "Middle", "Zeta"], seen);
+        Assert.False(page.HasMore);
+    }
+
+    [Fact]
     public async Task ConcurrentSearchNextCallsAreSerializedWithoutDuplicateBatches()
     {
         _options.BatchSize = 1;
