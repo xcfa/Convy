@@ -162,7 +162,7 @@ public sealed class JobService
     {
         if (requests.Count == 0)
         {
-            throw new ConvyRequestException("Nothing to download.");
+            throw new ConvyRequestException(ConvyErrorCode.InvalidArgument, "Nothing to download.");
         }
 
         var limits = _options.CurrentValue;
@@ -180,7 +180,9 @@ public sealed class JobService
         if (limits.MaxSizeGb > 0 && total > limits.MaxSizeGb * GiB)
         {
             throw new ConvyRequestException(
-                $"The download is {FormatGiB(total.Value)}, above the {limits.MaxSizeGb:0.##} GiB limit per job.");
+                ConvyErrorCode.SizeLimitExceeded,
+                $"The download is {FormatGiB(total.Value)}, above the {limits.MaxSizeGb:0.##} GiB limit per job.",
+                new Dictionary<string, object?> { ["size_bytes"] = total.Value, ["max_size_gb"] = limits.MaxSizeGb });
         }
 
         foreach (var directory in prepared.Where(p => p.DownloadDirectory is not null).GroupBy(p => p.DownloadDirectory!))
@@ -209,8 +211,13 @@ public sealed class JobService
 
         if (started.Count == 0)
         {
+            var failureCode = firstFailure is ConvyRequestException req ? req.Code : ConvyErrorCode.DownloaderError;
+            var failureDetails = firstFailure is ConvyRequestException reqDetails ? reqDetails.Details : null;
             throw new ConvyRequestException(
-                "No release could be added: " + string.Join("; ", failed.Select(f => $"{f.Request.Title}: {f.Error}")), firstFailure!);
+                failureCode,
+                "No release could be added: " + string.Join("; ", failed.Select(f => $"{f.Request.Title}: {f.Error}")),
+                firstFailure,
+                failureDetails);
         }
 
         var job = await _transitions.CreateGroupAsync(started.Select(s => s.Record).ToList(), cancellationToken).ConfigureAwait(false);
@@ -232,7 +239,10 @@ public sealed class JobService
         var job = await GetRequiredAsync(jobId, cancellationToken).ConfigureAwait(false);
         if (job.Status.IsTerminal())
         {
-            throw new ConvyRequestException($"Job {job.JobId} is already {job.Status.ToName()}.");
+            throw new ConvyRequestException(
+                ConvyErrorCode.InvalidState,
+                $"Job {job.JobId} is already {job.Status.ToName()}.",
+                new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
         }
 
         try
@@ -373,9 +383,21 @@ public sealed class JobService
         }
 
         DownloadItem? item;
+        var timeout = _options.CurrentValue.DownloaderQueryTimeout;
+        using var callCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        callCts.CancelAfter(timeout);
         try
         {
-            item = await downloader.GetItemAsync(release.ItemRef, cancellationToken).ConfigureAwait(false);
+            item = await downloader.GetItemAsync(release.ItemRef, callCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(
+                "Timed out reading job {JobId} from {Provider} after {Timeout} s.",
+                release.JobId, release.Provider, timeout.TotalSeconds);
+            var error = $"{release.Provider} is unreachable: timed out after {timeout.TotalSeconds:0.#} s.";
+            unreachable.TryAdd(release.Provider, error);
+            return new ReleaseView { Release = release, Status = release.Status, Error = error };
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -414,7 +436,10 @@ public sealed class JobService
 
         if (!SubpathValidator.TryValidate(request.Subpath, out var subpath, out var subpathError))
         {
-            throw new ConvyRequestException(prefix + subpathError);
+            throw new ConvyRequestException(
+                ConvyErrorCode.InvalidSubpath,
+                prefix + subpathError,
+                new Dictionary<string, object?> { ["subpath"] = request.Subpath });
         }
 
         var downloader = ResolveDownloader(request.Payload.Protocol);
@@ -426,12 +451,16 @@ public sealed class JobService
         if (await _store.FindActiveAsync(downloader.Provider, itemRef, cancellationToken).ConfigureAwait(false) is { } active)
         {
             throw new ConvyRequestException(
-                $"{prefix}This download is already job {active.JobId} ({active.Status.ToName()}); check it with get_jobs or cancel it first.");
+                ConvyErrorCode.DuplicateJob,
+                $"{prefix}This download is already job {active.JobId} ({active.Status.ToName()}); check it with get_jobs or cancel it first.",
+                new Dictionary<string, object?> { ["existing_job_id"] = active.JobId, ["status"] = active.Status.ToName() });
         }
 
         if (earlier.FirstOrDefault(e => e.Downloader.Provider == downloader.Provider && e.ItemRef == itemRef) is { } twin)
         {
-            throw new ConvyRequestException($"{prefix}It is the same download as '{twin.Request.Title}'.");
+            throw new ConvyRequestException(
+                ConvyErrorCode.DuplicateJob,
+                $"{prefix}It is the same download as '{twin.Request.Title}'.");
         }
 
         var key = (downloader.Provider, request.ClientCategory);
@@ -448,7 +477,10 @@ public sealed class JobService
             var target = PlacementPlanner.ResolveTarget(rules.ResolveRule(preliminary), subpath, downloadDirectory);
             if (!SubpathValidator.IsInside(_fileSystem.GetRealPath(target.BaseDirectory!), _fileSystem.GetRealPath(target.Directory!)))
             {
-                throw new ConvyRequestException($"{prefix}subpath resolves outside '{target.BaseDirectory}'.");
+                throw new ConvyRequestException(
+                    ConvyErrorCode.InvalidSubpath,
+                    $"{prefix}subpath resolves outside '{target.BaseDirectory}'.",
+                    new Dictionary<string, object?> { ["subpath"] = request.Subpath });
             }
         }
 
@@ -516,7 +548,10 @@ public sealed class JobService
     private async Task CancelReleaseAsync(JobRecord release, CancellationToken cancellationToken)
     {
         var downloader = _downloaders.FindByProvider(release.Provider)
-                         ?? throw new ConvyRequestException($"Downloader '{release.Provider}' is not configured.");
+                         ?? throw new ConvyRequestException(
+                             ConvyErrorCode.DownloaderError,
+                             $"Downloader '{release.Provider}' is not configured.",
+                             new Dictionary<string, object?> { ["provider"] = release.Provider });
 
         // The sync worker may update the release concurrently; retry on its fresh state.
         JobRecord? cancelled = null;
@@ -558,13 +593,19 @@ public sealed class JobService
     {
         if (!JobIds.TryParse(jobId, out var id))
         {
-            throw new ConvyRequestException($"'{jobId}' is not a job id (expected e.g. j_42).");
+            throw new ConvyRequestException(
+                ConvyErrorCode.InvalidArgument,
+                $"'{jobId}' is not a job id (expected e.g. j_42).",
+                new Dictionary<string, object?> { ["job_id"] = jobId });
         }
 
         var releases = await _store.GetGroupAsync(id, cancellationToken).ConfigureAwait(false);
         return releases.Count > 0
             ? JobState.From(releases)
-            : throw new ConvyRequestException($"Job {jobId} does not exist.");
+            : throw new ConvyRequestException(
+                ConvyErrorCode.NotFound,
+                $"Job {jobId} does not exist.",
+                new Dictionary<string, object?> { ["job_id"] = jobId });
     }
 
     private IDownloader ResolveDownloader(Protocol protocol)
@@ -575,7 +616,7 @@ public sealed class JobService
         }
         catch (InvalidOperationException ex)
         {
-            throw new ConvyRequestException(ex.Message, ex);
+            throw new ConvyRequestException(ConvyErrorCode.DownloaderError, ex.Message, ex);
         }
     }
 
@@ -591,8 +632,15 @@ public sealed class JobService
         if (free is not null && size.Value + reserve > free.Value)
         {
             throw new ConvyRequestException(
+                ConvyErrorCode.InsufficientSpace,
                 $"Not enough free space in '{downloadDirectory}': {FormatGiB(free.Value)} free, " +
-                $"{FormatGiB(size.Value)} needed" + (reserve > 0 ? $" plus a {FormatGiB(reserve)} reserve." : "."));
+                $"{FormatGiB(size.Value)} needed" + (reserve > 0 ? $" plus a {FormatGiB(reserve)} reserve." : "."),
+                new Dictionary<string, object?>
+                {
+                    ["free_bytes"] = free.Value,
+                    ["needed_bytes"] = size.Value,
+                    ["reserve_bytes"] = reserve,
+                });
         }
     }
 

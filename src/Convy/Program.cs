@@ -341,7 +341,7 @@ public class Program
 		builder.Services.AddSingleton<MediaDownloadService>();
 		builder.Services.AddSingleton<MediaCatalogService>();
 		builder.Services.AddSingleton<McpApiKeyValidator>();
-		builder.Services.AddConvyMcp();
+		builder.Services.AddConvyMcp(builder.Configuration);
 
 		// Controller-facing services: all endpoint logic lives here, controllers only delegate.
 		builder.Services.AddScoped<IFileEntryQueryService, FileEntryQueryService>();

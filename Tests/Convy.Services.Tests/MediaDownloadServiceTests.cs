@@ -84,7 +84,7 @@ public sealed class MediaDownloadServiceTests : IDisposable
         ]);
         _books.OnAdd = p => FakeDownloader.Item(((OpdsPayload)p).BookKey, DownloadState.Queued);
 
-        var response = await _service.DownloadAsync("r_1", "music", null, null, null, CancellationToken.None);
+        var response = await _service.DownloadAsync("music", [new DownloadRelease("r_1")], null, CancellationToken.None);
 
         Assert.Equal(1, response.FileCount);
         Assert.Null(response.SizeBytes);
@@ -117,7 +117,11 @@ public sealed class MediaDownloadServiceTests : IDisposable
     {
         await CacheAlbums(("r_1", "Evanescence - Fallen"), ("r_2", "Evanescence - The Open Door"));
 
-        var response = await _service.DownloadAsync("music", null, null, null, null, [new DownloadRelease("r_1", "Evanescence/2003 - Fallen"), new DownloadRelease("r_2", "Evanescence/2006 - The Open Door")], null, CancellationToken.None);
+        var response = await _service.DownloadAsync(
+            "music",
+            [new DownloadRelease("r_1", "Evanescence/2003 - Fallen"), new DownloadRelease("r_2", "Evanescence/2006 - The Open Door")],
+            null,
+            CancellationToken.None);
 
         Assert.Equal("j_1", response.JobId);
         Assert.Equal(2, _downloader.Added.Count);
@@ -133,18 +137,23 @@ public sealed class MediaDownloadServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task ResultIdAndReleasesAreExclusive()
+    public async Task EmptyReleasesAreRejectedAndMultiReleaseRethrowPreservesErrorCodeAndDetails()
     {
         await CacheAlbums(("r_1", "Evanescence - Fallen"));
 
-        var both = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.DownloadAsync("music", "r_1", null, null, null, [new DownloadRelease("r_1")], null, CancellationToken.None));
-        Assert.Contains("not both", both.Message);
+        var nullReleases = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.DownloadAsync("music", null, null, CancellationToken.None));
+        Assert.Equal(ConvyErrorCode.InvalidArgument, nullReleases.Code);
 
-        var none = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.DownloadAsync("music", null, null, null, null, null, null, CancellationToken.None));
-        Assert.Contains("Pass result_id", none.Message);
+        var emptyReleases = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.DownloadAsync("music", [], null, CancellationToken.None));
+        Assert.Equal(ConvyErrorCode.InvalidArgument, emptyReleases.Code);
 
-        var unknown = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.DownloadAsync("music", null, null, null, null, [new DownloadRelease("r_1"), new DownloadRelease("r_9")], null, CancellationToken.None));
+        var blankResultId = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.DownloadAsync("music", [new DownloadRelease(" ")], null, CancellationToken.None));
+        Assert.Equal(ConvyErrorCode.InvalidArgument, blankResultId.Code);
+
+        var unknown = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.DownloadAsync("music", [new DownloadRelease("r_1"), new DownloadRelease("r_9")], null, CancellationToken.None));
         Assert.StartsWith("r_9: ", unknown.Message);
+        Assert.Equal(ConvyErrorCode.Expired, unknown.Code);
+        Assert.Equal("r_9", unknown.Details!["result_id"]);
         Assert.Empty(_downloader.Added);
     }
 
@@ -157,7 +166,7 @@ public sealed class MediaDownloadServiceTests : IDisposable
     {
         await CacheResult();
 
-        var response = await _service.DownloadAsync("r_1", "music", "Evanescence/2003 - Fallen", null, null, CancellationToken.None);
+        var response = await _service.DownloadAsync("music", [new DownloadRelease("r_1", "Evanescence/2003 - Fallen")], null, CancellationToken.None);
 
         var (payload, selection, options) = Assert.Single(_downloader.Added);
         Assert.True(selection.IsAll);
@@ -177,7 +186,7 @@ public sealed class MediaDownloadServiceTests : IDisposable
     {
         await CacheResult();
 
-        await _service.DownloadAsync("r_1", "music", "Evanescence/2003 - Fallen", null, null, CancellationToken.None);
+        await _service.DownloadAsync("music", [new DownloadRelease("r_1", "Evanescence/2003 - Fallen")], null, CancellationToken.None);
 
         var job = Assert.Single(await _jobs.ListAsync(null, null, CancellationToken.None));
         Assert.Equal(new JobOrigin("prowlarr:1", "https://tracker.example/topic/42", "fallen"), job.Job.Origin);
@@ -189,7 +198,7 @@ public sealed class MediaDownloadServiceTests : IDisposable
         await CacheResult();
 
         var response = await _service.DownloadAsync(
-            "music", "r_1", "Evanescence/2003 - Fallen", null, null, null, "  Tag the album with beets.  ", CancellationToken.None);
+            "music", [new DownloadRelease("r_1", "Evanescence/2003 - Fallen")], "  Tag the album with beets.  ", CancellationToken.None);
 
         Assert.Equal("Tag the album with beets.", response.Instruction);
         Assert.Contains("handed off for processing", response.Note);
@@ -208,8 +217,9 @@ public sealed class MediaDownloadServiceTests : IDisposable
         await CacheResult();
 
         var error = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.DownloadAsync(
-            "music", "r_1", null, null, null, null, new string('x', JobInstructions.MaxLength + 1), CancellationToken.None));
+            "music", [new DownloadRelease("r_1")], new string('x', JobInstructions.MaxLength + 1), CancellationToken.None));
 
+        Assert.Equal(ConvyErrorCode.InvalidArgument, error.Code);
         Assert.Contains("too long", error.Message);
         Assert.Empty(_downloader.Added);
     }
@@ -220,7 +230,7 @@ public sealed class MediaDownloadServiceTests : IDisposable
         await CacheResult();
         _source.Listing = Album;
 
-        var response = await _service.DownloadAsync("r_1", "music", null, ["*.flac"], ["02*"], CancellationToken.None);
+        var response = await _service.DownloadAsync("music", [new DownloadRelease("r_1", null, ["*.flac"], ["02*"])], null, CancellationToken.None);
 
         var (payload, selection, _) = Assert.Single(_downloader.Added);
         Assert.Equal(["01 - Going Under.flac"], selection.Paths);
@@ -235,7 +245,7 @@ public sealed class MediaDownloadServiceTests : IDisposable
         await CacheResult();
         _source.Listing = Album;
 
-        await _service.DownloadAsync("r_1", "music", null, ["**/*"], null, CancellationToken.None);
+        await _service.DownloadAsync("music", [new DownloadRelease("r_1", null, ["**/*"], null)], null, CancellationToken.None);
 
         Assert.True(Assert.Single(_downloader.Added).Selection.IsAll);
     }
@@ -247,23 +257,25 @@ public sealed class MediaDownloadServiceTests : IDisposable
         _source.HangOnListing = true;
 
         var ex = await Assert.ThrowsAsync<ConvyRequestException>(
-            () => _service.DownloadAsync("r_1", "music", null, ["*.flac"], null, CancellationToken.None));
+            () => _service.DownloadAsync("music", [new DownloadRelease("r_1", null, ["*.flac"], null)], null, CancellationToken.None));
 
+        Assert.Equal(ConvyErrorCode.FileListTimeout, ex.Code);
         Assert.Contains("without include/exclude", ex.Message);
         Assert.Empty(_downloader.Added);
     }
 
     [Theory]
-    [InlineData("r_1", "films", null, "Unknown category")]
-    [InlineData("r_1", "music", "../x", "'..'")]
-    [InlineData("r_2", "music", null, "unknown or expired")]
-    public async Task InvalidRequestsAreRejectedBeforeDownloading(string resultId, string category, string? subpath, string message)
+    [InlineData("r_1", "films", null, "Unknown category", ConvyErrorCode.UnknownCategory)]
+    [InlineData("r_1", "music", "../x", "'..'", ConvyErrorCode.InvalidSubpath)]
+    [InlineData("r_2", "music", null, "unknown or expired", ConvyErrorCode.Expired)]
+    public async Task InvalidRequestsAreRejectedBeforeDownloading(string resultId, string category, string? subpath, string message, ConvyErrorCode expectedCode)
     {
         await CacheResult();
 
         var ex = await Assert.ThrowsAsync<ConvyRequestException>(
-            () => _service.DownloadAsync(resultId, category, subpath, null, null, CancellationToken.None));
+            () => _service.DownloadAsync(category, [new DownloadRelease(resultId, subpath)], null, CancellationToken.None));
 
+        Assert.Equal(expectedCode, ex.Code);
         Assert.Contains(message, ex.Message);
         Assert.Empty(_downloader.Added);
     }

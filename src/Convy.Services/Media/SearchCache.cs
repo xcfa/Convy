@@ -55,6 +55,13 @@ public interface ISearchCache
 
     Task UpdateSessionAsync(string id, int nextSourceIndex, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Atomically advances <see cref="SearchSession.NextSourceIndex"/> from
+    /// <paramref name="expectedNextSourceIndex"/> to <paramref name="nextSourceIndex"/>.
+    /// Returns <c>true</c> if the update succeeded, or <c>false</c> if another caller already advanced it.
+    /// </summary>
+    Task<bool> TryAdvanceSessionAsync(string id, int expectedNextSourceIndex, int nextSourceIndex, CancellationToken cancellationToken);
+
     Task<IReadOnlyList<CachedResult>> GetSessionResultsAsync(string searchId, CancellationToken cancellationToken);
 
     /// <summary>Inserts new results and updates existing ones (merged sources/queries).</summary>
@@ -138,6 +145,17 @@ public sealed class EfSearchCache : ISearchCache
             .Where(s => s.Id == id)
             .ExecuteUpdateAsync(u => u.SetProperty(s => s.NextSourceIndex, nextSourceIndex), cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    public async Task<bool> TryAdvanceSessionAsync(
+        string id, int expectedNextSourceIndex, int nextSourceIndex, CancellationToken cancellationToken)
+    {
+        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        var affected = await db.SearchSessions
+            .Where(s => s.Id == id && s.NextSourceIndex == expectedNextSourceIndex)
+            .ExecuteUpdateAsync(u => u.SetProperty(s => s.NextSourceIndex, nextSourceIndex), cancellationToken)
+            .ConfigureAwait(false);
+        return affected == 1;
     }
 
     public async Task<IReadOnlyList<CachedResult>> GetSessionResultsAsync(string searchId, CancellationToken cancellationToken)

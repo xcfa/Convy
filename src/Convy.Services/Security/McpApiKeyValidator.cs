@@ -1,16 +1,29 @@
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 
 namespace Convy.Services.Security;
 
-/// <summary>Access settings of the MCP endpoint (<c>MCP__APIKEY</c>).</summary>
+/// <summary>Access and runtime settings of the MCP endpoint (<c>MCP__APIKEY</c> and <c>mcp</c> section).</summary>
 public sealed class McpOptions
 {
     public const string SectionName = "Mcp";
 
     /// <summary>Key the agent must present; without it <c>/mcp</c> refuses every request.</summary>
     public string? ApiKey { get; set; }
+
+    /// <summary>Optional global release/workflow preferences surfaced via MCP prompts.</summary>
+    [ConfigurationKeyName("preferences")]
+    public string? Preferences { get; set; }
+
+    /// <summary>Time-to-live for in-memory MCP tasks, in minutes.</summary>
+    [ConfigurationKeyName("task_ttl_min")]
+    public double TaskTtlMinutes { get; set; } = 30;
+
+    /// <summary>Suggested client poll interval for MCP tasks, in milliseconds.</summary>
+    [ConfigurationKeyName("task_poll_interval_ms")]
+    public int TaskPollIntervalMs { get; set; } = 1000;
 }
 
 /// <summary>Outcome of an MCP key check.</summary>
