@@ -477,7 +477,7 @@ public sealed class SearchServiceTests : IDisposable
     {
         _a.Failure = new SourceException(SourceErrorKind.Challenge, "Cloudflare check required.")
         {
-            ChallengeUrl = new Uri("https://example.test/challenge/abc"),
+            ChallengeUrl = new Uri("https://example.test/challenge/abc?next=/search a"),
             ChallengeId = "chk_abc",
         };
         _b.Results["q"] = [FakeSource.Content("Found")];
@@ -488,11 +488,11 @@ public sealed class SearchServiceTests : IDisposable
         var challenged = Assert.Single(response.Sources, s => s.Id == "prowlarr:1");
         Assert.Equal("challenge", challenged.Status);
         Assert.Equal("Cloudflare check required.", challenged.Message);
-        Assert.Equal("https://example.test/challenge/abc", challenged.ChallengeUrl);
+        Assert.Equal("https://example.test/challenge/abc?next=/search%20a", challenged.ChallengeUrl);
         Assert.Equal("chk_abc", challenged.ChallengeId);
 
         var challengedJson = System.Text.Json.JsonSerializer.Serialize(challenged);
-        Assert.Contains("\"challenge_url\":\"https://example.test/challenge/abc\"", challengedJson);
+        Assert.Contains("\"challenge_url\":\"https://example.test/challenge/abc?next=/search%20a\"", challengedJson);
         Assert.Contains("\"challenge_id\":\"chk_abc\"", challengedJson);
 
         var ok = Assert.Single(response.Sources, s => s.Id == "prowlarr:2");

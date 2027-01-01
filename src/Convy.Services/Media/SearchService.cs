@@ -380,7 +380,7 @@ public sealed class SearchService
                 results,
                 status,
                 ex.Message,
-                ex.ChallengeUrl?.ToString(),
+                ex.ChallengeUrl?.AbsoluteUri,
                 ex.ChallengeId);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
