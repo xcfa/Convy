@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using System.Threading.Channels;
 
 namespace Convy.Services.Diagnostics;
 
@@ -42,6 +43,33 @@ public sealed record LogPage(
     [property: JsonPropertyName("entries")] IReadOnlyList<LogEntry> Entries,
     [property: JsonPropertyName("last_seq")] long LastSequence);
 
+/// <summary>Active push subscription to a <see cref="LogBuffer"/>.</summary>
+public sealed class LogSubscription : IDisposable
+{
+    private readonly Channel<LogEntry> _channel;
+    private readonly Action _unsubscribe;
+    private int _disposed;
+
+    internal LogSubscription(Channel<LogEntry> channel, Action unsubscribe)
+    {
+        _channel = channel;
+        _unsubscribe = unsubscribe;
+    }
+
+    public ChannelReader<LogEntry> Reader => _channel.Reader;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _unsubscribe();
+        _channel.Writer.TryComplete();
+    }
+}
+
 /// <summary>
 /// Keeps the most recent log entries in memory for the UI. Writers never block for long:
 /// adding is a short critical section; the oldest entries are dropped beyond the capacity.
@@ -51,13 +79,56 @@ public sealed class LogBuffer
     /// <summary>Entries kept by default.</summary>
     public const int DefaultCapacity = 5000;
 
+    /// <summary>Entries buffered per live subscriber before the oldest unread ones are dropped.</summary>
+    public const int DefaultSubscriberCapacity = 512;
+
     private readonly object _gate = new();
     private readonly LogEntry?[] _entries;
+    private readonly Dictionary<long, Channel<LogEntry>> _subscribers = new();
     private long _lastSequence;
+    private long _nextSubscriberId;
 
     public LogBuffer(int capacity = DefaultCapacity)
     {
         _entries = new LogEntry?[Math.Max(1, capacity)];
+    }
+
+    /// <summary>Number of active live subscribers.</summary>
+    public int SubscriberCount
+    {
+        get
+        {
+            lock (_gate) return _subscribers.Count;
+        }
+    }
+
+    /// <summary>
+    /// Registers a bounded push subscription that receives every entry added from this point on.
+    /// When the subscriber falls behind, the oldest unread entries are dropped without blocking writers.
+    /// </summary>
+    public LogSubscription Subscribe(int capacity = DefaultSubscriberCapacity)
+    {
+        var channel = Channel.CreateBounded<LogEntry>(new BoundedChannelOptions(Math.Max(1, capacity))
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = true,
+            SingleWriter = false,
+        });
+
+        long id;
+        lock (_gate)
+        {
+            id = ++_nextSubscriberId;
+            _subscribers[id] = channel;
+        }
+
+        return new LogSubscription(channel, () =>
+        {
+            lock (_gate)
+            {
+                _subscribers.Remove(id);
+            }
+        });
     }
 
     public void Add(
@@ -72,8 +143,12 @@ public sealed class LogBuffer
         lock (_gate)
         {
             var sequence = ++_lastSequence;
-            _entries[sequence % _entries.Length] =
-                new LogEntry(sequence, timestamp, level, category, message, exception, jobId, properties is { Count: > 0 } ? properties : null);
+            var entry = new LogEntry(sequence, timestamp, level, category, message, exception, jobId, properties is { Count: > 0 } ? properties : null);
+            _entries[sequence % _entries.Length] = entry;
+            foreach (var subscriber in _subscribers.Values)
+            {
+                subscriber.Writer.TryWrite(entry);
+            }
         }
     }
 

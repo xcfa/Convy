@@ -1,10 +1,12 @@
 using System;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using Convy.Mcp;
 using Convy.Startup;
 using Convy.Ui;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 
 namespace Convy;
@@ -36,6 +38,9 @@ public class Program
         builder.Services.AddConvyMcp(builder.Configuration);
         builder.AddConvyUi(connectionString);
         builder.Services.AddConvySync();
+
+        builder.Services.ConfigureHttpJsonOptions(options =>
+            options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 
         var app = builder.Build();
 
