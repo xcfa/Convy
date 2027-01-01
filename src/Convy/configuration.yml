@@ -6,13 +6,17 @@
 #
 # Webhooks. Each one subscribes to events (default: linked only):
 #   linked        once per sync cycle (batch) after linking finishes, JSON body
-#                 { "linked": [ ... ], "errors": [ ... ] }. Item properties for params:
-#                 hash, name, category, savePath, targetPath, size, state, tags,
-#                 plus job_id and provider for items of agent jobs.
+#                 { "event": "linked", "linked": [ ... ], "errors": [ ... ] }.
+#                 Item properties for params: hash, name, category, savePath,
+#                 targetPath, size, state, tags, plus job_id and provider for
+#                 items of agent jobs.
 #   job_status    one POST per job status change (see README for the body).
 #   source_error  one POST when a source turns auth_failed or error:
 #                 { "event", "source", "status", "message" }.
-# job_status and source_error are retried up to 5 times with a growing delay.
+# All webhook events (linked, job_status, source_error) are persisted to the SQLite
+# WebhookOutbox table and delivered by isolated per-webhook FIFO workers with
+# exponential backoff retries, surviving restarts without blocking sync cycles.
+# Invalid headers in this file are stripped on load/reload with an error log.
 #
 # When params are omitted, all properties are sent. For job_status/source_error,
 # params pick fields of the event body.
@@ -83,11 +87,26 @@ serilog:
 #     - 192.168.0.0/16
 #     - 172.16.0.0/12
 
+# Reverse proxy (X-Forwarded-For / X-Forwarded-Proto): only headers sent by a
+# configured proxy IP or CIDR network (plus loopback) are trusted before the IP
+# allow-list checks the client address. Untrusted clients cannot spoof it.
+# Environment variable alternative:
+#   ForwardedHeaders__KnownProxies__0=172.18.0.2
+#   ForwardedHeaders__KnownIPNetworks__0=172.18.0.0/16
+#   ForwardedHeaders__ForwardLimit=1
+# forwardedHeaders:
+#   forwardLimit: 1
+#   knownProxies:
+#     - 172.18.0.2
+#   knownIPNetworks:
+#     - 172.18.0.0/16
+
 # ── Web UI ─────────────────────────────────────────────────────────────────
 # Logs, status, jobs and a read-only view of the database at /. Users sign in with
 # OpenID Connect (Authelia or any other provider); the UI stays off until the client
-# below is configured. Only / and /api/ui are protected this way: /mcp keeps its API
-# key, /sync, /health and /api/v1 stay behind the IP allow-list alone. Read at
+# below is configured. Only / and /api/ui are protected this way: /mcp, /api/v1/sources,
+# /api/v1/jobs and /api/captcha keep the API key, while /health and the rest of /api/v1
+# stay behind the IP allow-list alone. Read at
 # startup; changes need a restart. Pass the client secret as a Docker secret named
 # Ui__Oidc__ClientSecret, not here. See README "Web UI" for the Authelia client.
 # ui:
@@ -219,9 +238,11 @@ serilog:
 #   min_free_space_gb: 0         # space that must stay free in the download directory
 #   downloader_query_timeout_sec: 5  # per-call timeout when querying a downloader in get_jobs / get_job
 #   processing_path: /data/downloads/pending-processing
-#                                # jobs with an instruction are hard-linked into <processing_path>/<job_id>
-#                                # for an agent to process (same filesystem as the downloads); without it
-#                                # their files stay where the client put them
+#                                # jobs with an instruction are staged into <processing_path>/<job_id>
+#                                # (or <processing_path>/<job_id>/<release_id> for multi-release jobs) using
+#                                # CoW reflinks (Btrfs/XFS) with automatic copy fallback so seeding files are
+#                                # never modified in place; cleaned up automatically on complete/cancel.
+#                                # Without it, their files stay where the client put them.
 
 # webhooks:
 #   - name: Send anime to telegram
@@ -245,3 +266,12 @@ serilog:
 #     headers:                   # sent with every request; values are kept secret in the UI
 #       - name: Authorization
 #         value: Bearer change-me  # or a Docker secret: Webhooks__2__headers__0__value
+#
+# Delivery settings for the persistent SQLite webhook outbox (hot-reloaded).
+# All values are optional; the defaults are shown.
+# webhookDelivery:
+#   max_retries: 5               # retries after a failed delivery (0 = no retries)
+#   first_retry_delay_sec: 2     # delay before the first retry; doubles each retry
+#   max_retry_delay_sec: 300     # upper bound for exponential backoff delay
+#   poll_interval_sec: 5         # fallback scan interval for pending outbox rows
+#   retention_days: 7            # days to keep delivered/failed/cancelled outbox rows

@@ -14,6 +14,8 @@ public sealed class TrueExpression : IExpression
 
     public bool Evaluate(IReadOnlyDictionary<string, object?> properties) => true;
 
+    public bool? EvaluatePartial(IReadOnlyDictionary<string, object?> knownProperties) => true;
+
     public void CollectProperties(ISet<string> names)
     {
     }

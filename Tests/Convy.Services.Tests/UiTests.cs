@@ -241,7 +241,7 @@ public class UiOptionsTests
     [InlineData("GET", "/api/ui/status", false)]
     [InlineData("HEAD", "/auth/login", false)]
     [InlineData("POST", "/api/uix", false)]
-    [InlineData("POST", "/sync", false)]
+    [InlineData("POST", "/api/v1/sync/queue", false)]
     [InlineData("POST", "/mcp", false)]
     public void StateChangingUiRequestsNeedTheUiHeader(string method, string path, bool needed)
     {
@@ -323,7 +323,7 @@ public sealed class DataBrowserServiceTests : IDisposable
         var tables = await _service.GetTablesAsync(CancellationToken.None);
 
         Assert.Equal(
-            ["DownloadStates", "FileEntries", "FileListings", "GalleryDownloads", "Jobs", "OpdsDownloads", "SearchResults", "SearchSessions", "UserSettings", "Webhooks"],
+            ["DownloadStates", "FileEntries", "FileListings", "GalleryDownloads", "Jobs", "OpdsDownloads", "SearchResults", "SearchSessions", "UserSettings", "WebhookOutbox", "Webhooks"],
             tables.Select(t => t.Name));
         Assert.Equal(3, tables.Single(t => t.Name == "SearchResults").Rows);
         Assert.Equal(1, tables.Single(t => t.Name == "UserSettings").Rows);
@@ -478,9 +478,10 @@ public sealed class UiStatusServiceTests : IDisposable
         var registry = new SourceRegistry(
             [new StaticProvider(new FakeSource("prowlarr:1", "Rutracker"))], Media.Health(), _time, NullLogger<SourceRegistry>.Instance);
         await registry.RefreshAsync(CancellationToken.None);
+        var fakeFs = new FakeFileSystem();
         var jobs = new JobService(
             new DownloaderResolver([qbittorrent]), new FakeRules(), store, new JobTransitions(store, new RecordingJobEvents()),
-            new FakeFileSystem(), new StaticOptions<JobOptions>(new JobOptions()), _time, NullLogger<JobService>.Instance);
+            fakeFs, fakeFs, new StaticOptions<JobOptions>(new JobOptions()), _time, NullLogger<JobService>.Instance);
 
         var service = new UiStatusService(
             new FakeSyncControl(),

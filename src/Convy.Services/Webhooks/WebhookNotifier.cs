@@ -1,26 +1,35 @@
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+
 namespace Convy.Services.Webhooks;
 
 /// <summary>
-/// Sends a single POST per configured webhook at the end of a sync cycle (the
-/// <c>linked</c> event). The JSON body contains <c>linked</c> (array of item property
-/// objects) and <c>errors</c> (array of <c>{hash, error}</c> objects).
-/// When explicit <see cref="WebhookConfig.Params"/> are set, only the
-/// configured body-place params appear in each linked item; query-place
-/// params are appended to the URL.
+/// Persists one <c>linked</c> outbox row per matching active webhook at the end of a sync cycle.
+/// The JSON body contains <c>event</c> (<c>"linked"</c>), <c>linked</c> (array of item property
+/// objects), and <c>errors</c> (array of <c>{hash, error}</c> objects).
+/// When explicit <see cref="WebhookConfig.Params"/> are set, only the configured body-place
+/// params appear in each linked item; query-place params are emitted as repeated query parameters
+/// (<c>?key=v1&amp;key=v2</c>) across items.
 /// When no params are configured, every item property is included.
-/// Only webhooks subscribed to <c>linked</c> (the default) are called.
+/// Only webhooks subscribed to <c>linked</c> (the default) are enqueued.
 /// </summary>
 public sealed class WebhookNotifier : IWebhookNotifier
 {
-    private readonly Func<IReadOnlyList<WebhookConfig>> _webhooks;
-    private readonly WebhookSender _sender;
+    private readonly WebhookCatalog _catalog;
+    private readonly IWebhookOutboxStore _outbox;
+    private readonly IWebhookOutboxSignal? _signal;
+    private readonly ILogger<WebhookNotifier> _logger;
 
-    /// <param name="webhooks">Returns the current webhook configuration (it may be reloaded).</param>
-    /// <param name="sender">Sends the requests.</param>
-    public WebhookNotifier(Func<IReadOnlyList<WebhookConfig>> webhooks, WebhookSender sender)
+    public WebhookNotifier(
+        WebhookCatalog catalog,
+        IWebhookOutboxStore outbox,
+        IWebhookOutboxSignal? signal,
+        ILogger<WebhookNotifier> logger)
     {
-        _webhooks = webhooks;
-        _sender = sender;
+        _catalog = catalog;
+        _outbox = outbox;
+        _signal = signal;
+        _logger = logger;
     }
 
     public async Task NotifyAsync(WebhookBatch batch, CancellationToken cancellationToken)
@@ -30,19 +39,46 @@ public sealed class WebhookNotifier : IWebhookNotifier
             return;
         }
 
-        foreach (var webhook in _webhooks().Where(w => WebhookEvents.Subscribes(w, WebhookEvents.Linked)))
+        try
         {
-            var linked = FilterLinked(webhook, batch.Linked);
-
-            // Skip webhooks whose rule filter matched nothing this cycle and
-            // that have no errors to report.
-            if (linked.Count == 0 && batch.Errors.Count == 0)
+            var items = new List<NewWebhookOutboxItem>();
+            foreach (var target in _catalog.ActiveTargets)
             {
-                continue;
+                if (!WebhookEvents.Subscribes(target.Config, WebhookEvents.Linked))
+                {
+                    continue;
+                }
+
+                var linked = FilterLinked(target.Config, batch.Linked);
+
+                // Skip webhooks whose rule filter matched nothing this cycle and
+                // that have no errors to report.
+                if (linked.Count == 0 && batch.Errors.Count == 0)
+                {
+                    continue;
+                }
+
+                var (body, query) = BuildLinked(target.Config, linked, batch.Errors);
+                var bodyJson = JsonSerializer.Serialize(body);
+                items.Add(new NewWebhookOutboxItem(target.WebhookId, WebhookEvents.Linked, bodyJson, query));
             }
 
-            var (body, query) = BuildLinked(webhook, linked, batch.Errors);
-            await _sender.SendAsync(webhook, body, query, cancellationToken).ConfigureAwait(false);
+            if (items.Count == 0)
+            {
+                return;
+            }
+
+            await _outbox.EnqueueAsync(items, cancellationToken).ConfigureAwait(false);
+            _signal?.Signal(items.Select(i => i.WebhookId));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // Linking state has already been committed; an outbox failure must not fail the sync cycle.
+            _logger.LogError(ex, "Could not persist linked webhook events to the outbox.");
         }
     }
 
@@ -64,14 +100,14 @@ public sealed class WebhookNotifier : IWebhookNotifier
             .ToList();
     }
 
-    /// <summary>The <c>linked</c> request of a webhook: the body and the query parameters.</summary>
-    public static (object Body, IReadOnlyDictionary<string, string> Query) BuildLinked(
+    /// <summary>The <c>linked</c> request of a webhook: the body and the ordered query parameters.</summary>
+    public static (object Body, IReadOnlyList<KeyValuePair<string, string>> Query) BuildLinked(
         WebhookConfig webhook,
         IReadOnlyList<WebhookLinkedItem> linked,
         IReadOnlyList<WebhookError> errors)
     {
         var hasExplicitParams = webhook.Params is { Count: > 0 };
-        var queryParams = new Dictionary<string, string>();
+        var queryParams = new List<KeyValuePair<string, string>>();
 
         var linkedItems = new List<Dictionary<string, string>>();
         foreach (var (_, properties) in linked)
@@ -96,7 +132,7 @@ public sealed class WebhookNotifier : IWebhookNotifier
                     }
                     else
                     {
-                        queryParams[param.Name] = resolved;
+                        queryParams.Add(new KeyValuePair<string, string>(param.Name, resolved));
                     }
                 }
             }
@@ -110,6 +146,6 @@ public sealed class WebhookNotifier : IWebhookNotifier
             ["error"] = e.Message,
         }).ToList();
 
-        return (new { linked = linkedItems, errors = errorItems }, queryParams);
+        return (new { @event = WebhookEvents.Linked, linked = linkedItems, errors = errorItems }, queryParams);
     }
 }

@@ -382,8 +382,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     let message = `${response.status} ${response.statusText}`;
     try {
       const body = await response.json();
-      if (body && typeof body.error === "string") message = body.error;
-      else if (body && typeof body.title === "string") message = body.title;
+      const detail =
+        (typeof body?.detail === "string" && body.detail) ||
+        (typeof body?.title === "string" && body.title) ||
+        (typeof body?.error === "string" && body.error);
+      if (detail) message = detail;
     } catch {
       // Not JSON; keep the status line.
     }

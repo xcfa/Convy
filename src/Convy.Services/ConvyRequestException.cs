@@ -58,7 +58,7 @@ public static class ConvyErrorCodeNames
 /// meant to be shown to the caller as is; <see cref="Code"/> and <see cref="Details"/> give
 /// callers a machine-readable classification.
 /// </summary>
-public sealed class ConvyRequestException : Exception
+public class ConvyRequestException : Exception
 {
     public ConvyErrorCode Code { get; }
 
@@ -90,4 +90,21 @@ public sealed class ConvyRequestException : Exception
         Code = code;
         Details = details;
     }
+}
+
+/// <summary>The requested job id does not exist.</summary>
+public sealed class JobNotFoundException : ConvyRequestException
+{
+    public JobNotFoundException(string jobId)
+        : base(
+            ConvyErrorCode.NotFound,
+            $"Job {jobId} does not exist.",
+            new Dictionary<string, object?> { ["job_id"] = jobId }) { }
+}
+
+/// <summary>The requested job transition is invalid for its current state or raced with another writer.</summary>
+public sealed class JobStateConflictException : ConvyRequestException
+{
+    public JobStateConflictException(string message, IReadOnlyDictionary<string, object?>? details = null)
+        : base(ConvyErrorCode.InvalidState, message, details) { }
 }

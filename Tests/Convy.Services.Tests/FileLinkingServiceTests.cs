@@ -25,6 +25,17 @@ public class FileLinkingServiceTests
             Existing.Add(destination);
         }
 
+        public void CloneOrCopy(string source, string destination)
+        {
+            if (FailOnSource.Contains(source))
+                throw new IOException("clone failed");
+
+            Created.Add((source, destination));
+            Existing.Add(destination);
+        }
+
+        public void DeleteDirectory(string path) { }
+
         public bool IsSameFile(string source, string destination) =>
             SameFileCheck?.Invoke(source, destination) ?? (Existing.Contains(source) && Existing.Contains(destination));
     }

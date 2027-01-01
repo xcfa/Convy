@@ -58,7 +58,10 @@ internal sealed class FakeFileSystem : IFileSystemInspector, IFileLinker
     public HashSet<string> Directories { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, string> Mounts { get; } = new(StringComparer.Ordinal);
     public List<(string Source, string Destination)> Links { get; } = [];
+    public List<(string Source, string Destination)> Clones { get; } = [];
+    public List<string> DeletedDirectories { get; } = [];
     public HashSet<string> FailingSources { get; } = new(StringComparer.Ordinal);
+    public Exception? DeleteFailure { get; set; }
     public HashSet<(string Source, string Destination)> DifferentFiles { get; } = [];
     public long? FreeSpace { get; set; }
 
@@ -106,11 +109,49 @@ internal sealed class FakeFileSystem : IFileSystemInspector, IFileLinker
         Files.Add(Norm(destination));
     }
 
+    public void CloneOrCopy(string source, string destination)
+    {
+        if (FailingSources.Contains(Norm(source)))
+            throw new IOException("clone/copy failed");
+
+        var normDest = Norm(destination);
+        Clones.Add((Norm(source), normDest));
+        Files.Add(normDest);
+        AddParentDirectories(normDest);
+    }
+
+    public void DeleteDirectory(string path)
+    {
+        if (DeleteFailure is not null)
+            throw DeleteFailure;
+
+        var norm = Norm(path).TrimEnd('/');
+        DeletedDirectories.Add(norm);
+        Directories.RemoveWhere(d => d == norm || d.StartsWith(norm + "/", StringComparison.Ordinal));
+        Files.RemoveWhere(f => f.StartsWith(norm + "/", StringComparison.Ordinal));
+    }
+
     public bool IsSameFile(string source, string destination)
     {
         var s = Norm(source);
         var d = Norm(destination);
         return Files.Contains(s) && Files.Contains(d) && !DifferentFiles.Contains((s, d));
+    }
+
+    private void AddParentDirectories(string normalizedFilePath)
+    {
+        var dir = normalizedFilePath;
+        while (true)
+        {
+            var slash = dir.LastIndexOf('/');
+            if (slash <= 0)
+            {
+                break;
+            }
+
+            dir = dir[..slash];
+            Directories.Add(dir);
+        }
     }
 
     /// <summary>Normalises Windows test-run separators so expectations can use '/'.</summary>

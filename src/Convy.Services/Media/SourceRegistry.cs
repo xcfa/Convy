@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Threading.Channels;
+using Convy.Services.Extensions;
 using Convy.Services.Webhooks;
 using Convy.Sources;
 using Microsoft.Extensions.Logging;
@@ -54,11 +55,16 @@ public sealed class SourceRegistry : ISourceRegistry, IDisposable
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(5);
 
     private readonly IReadOnlyList<ISourceProvider> _providers;
+    private readonly IReadOnlyList<ExtensionHost> _extensionHosts;
     private readonly ISourceHealth _health;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<SourceRegistry> _logger;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
+    private readonly object _stateLock = new();
     private readonly Dictionary<string, IReadOnlyList<IContentSource>> _lastKnown = new(StringComparer.Ordinal);
+    private readonly List<ExtensionUnloaded> _unloadedDuringRefresh = [];
+    private bool _refreshing;
+    private int _disposed;
 
     // One pending request is enough: the next listing serves everyone who asked.
     private readonly Channel<bool> _refreshRequests = Channel.CreateBounded<bool>(
@@ -71,9 +77,14 @@ public sealed class SourceRegistry : ISourceRegistry, IDisposable
         IEnumerable<ISourceProvider> providers, ISourceHealth health, TimeProvider timeProvider, ILogger<SourceRegistry> logger)
     {
         _providers = providers.ToList();
+        _extensionHosts = _providers.OfType<ExtensionHost>().ToList();
         _health = health;
         _timeProvider = timeProvider;
         _logger = logger;
+        foreach (var host in _extensionHosts)
+        {
+            host.Unloaded += OnExtensionUnloaded;
+        }
     }
 
     public async Task<IReadOnlyList<IContentSource>> GetSourcesAsync(CancellationToken cancellationToken) =>
@@ -131,7 +142,60 @@ public sealed class SourceRegistry : ISourceRegistry, IDisposable
 
     public Task RefreshNowAsync(CancellationToken cancellationToken) => RefreshSnapshotAsync(cancellationToken, force: true);
 
-    public void Dispose() => _refreshGate.Dispose();
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        foreach (var host in _extensionHosts)
+        {
+            host.Unloaded -= OnExtensionUnloaded;
+        }
+
+        _refreshGate.Dispose();
+    }
+
+    private void OnExtensionUnloaded(ExtensionUnloaded unloaded)
+    {
+        lock (_stateLock)
+        {
+            if (_refreshing)
+            {
+                _unloadedDuringRefresh.Add(unloaded);
+            }
+
+            foreach (var providerName in unloaded.ProviderNames)
+            {
+                _lastKnown.Remove(providerName);
+            }
+
+            foreach (var key in _lastKnown.Keys.ToList())
+            {
+                var known = _lastKnown[key];
+                if (known.Any(s => IsFromPackage(s, unloaded.Package)))
+                {
+                    _lastKnown[key] = known.Where(s => !IsFromPackage(s, unloaded.Package)).ToList();
+                }
+            }
+
+            if (_snapshot is { } current)
+            {
+                var providerSet = unloaded.ProviderNames.Count > 0
+                    ? new HashSet<string>(unloaded.ProviderNames, StringComparer.Ordinal)
+                    : null;
+                var sources = current.Sources.Where(s => !IsFromPackage(s, unloaded.Package)).ToList();
+                var errors = providerSet is null
+                    ? current.Errors
+                    : current.Errors.Where(e => !providerSet.Contains(e.Provider)).ToList();
+                _snapshot = new Snapshot(sources, errors, current.RefreshedAt);
+            }
+        }
+    }
+
+    private static bool IsFromPackage(IContentSource source, string package) =>
+        source is ExtensionUnit unit && string.Equals(unit.Package, package, StringComparison.OrdinalIgnoreCase);
 
     private async Task RefreshLoggedAsync(CancellationToken stoppingToken)
     {
@@ -156,53 +220,109 @@ public sealed class SourceRegistry : ISourceRegistry, IDisposable
                 return current;
             }
 
-            var providers = _providers.SelectMany(p => p is ISourceProviderGroup group ? group.Providers : [p]).ToList();
-            var listings = await Task.WhenAll(providers.Select(p => ListAsync(p, cancellationToken))).ConfigureAwait(false);
-
-            var sources = new List<IContentSource>();
-            var errors = new List<SourceProviderError>();
-            foreach (var listing in listings)
+            lock (_stateLock)
             {
-                var provider = listing.Provider;
-                if (listing.Failure is null)
-                {
-                    _lastKnown[provider.Name] = listing.Sources;
-                    sources.AddRange(listing.Sources);
-
-                    foreach (var source in listing.Sources.Where(s => s.Status != SourceStatus.Disabled))
-                    {
-                        _health.Report(source.Id, source.Status == SourceStatus.Ok ? "ok" : "error", source.StatusMessage);
-                    }
-
-                    continue;
-                }
-
-                var failure = listing.Failure;
-                var previous = _lastKnown.GetValueOrDefault(provider.Name) ?? [];
-                _logger.LogWarning(failure,
-                    "Could not list the sources of {Provider}; keeping {Count} known source(s).", provider.Name, previous.Count);
-                sources.AddRange(previous);
-                errors.Add(new SourceProviderError(provider.Name, failure.Message, previous.Count));
-
-                // Every source of the provider is affected; before any is known, the
-                // provider itself is reported (e.g. a rejected Prowlarr key at startup).
-                var status = failure is SourceException { Kind: var kind }
-                    ? kind switch
-                    {
-                        SourceErrorKind.AuthFailed => "auth_failed",
-                        SourceErrorKind.Challenge => "challenge",
-                        _ => "error",
-                    }
-                    : "error";
-                foreach (var id in previous.Count > 0 ? previous.Select(s => s.Id) : [provider.Name])
-                {
-                    _health.Report(id, status, failure.Message);
-                }
+                _refreshing = true;
+                _unloadedDuringRefresh.Clear();
             }
 
-            var snapshot = new Snapshot(sources, errors, _timeProvider.GetUtcNow());
-            _snapshot = snapshot;
-            return snapshot;
+            try
+            {
+                var providers = _providers.SelectMany(p => p is ISourceProviderGroup group ? group.Providers : [p]).ToList();
+                var listings = await Task.WhenAll(providers.Select(p => ListAsync(p, cancellationToken))).ConfigureAwait(false);
+
+                var sources = new List<IContentSource>();
+                var errors = new List<SourceProviderError>();
+                var healthReports = new List<(string Id, string Status, string? Message)>();
+                Snapshot snapshot;
+
+                lock (_stateLock)
+                {
+                    HashSet<string>? unloadedPackages = null;
+                    HashSet<string>? unloadedProviders = null;
+                    if (_unloadedDuringRefresh.Count > 0)
+                    {
+                        unloadedPackages = new HashSet<string>(_unloadedDuringRefresh.Select(u => u.Package), StringComparer.OrdinalIgnoreCase);
+                        unloadedProviders = new HashSet<string>(_unloadedDuringRefresh.SelectMany(u => u.ProviderNames), StringComparer.Ordinal);
+                    }
+
+                    bool IsUnloadedSource(IContentSource source) =>
+                        unloadedPackages is not null
+                        && source is ExtensionUnit unit
+                        && unloadedPackages.Contains(unit.Package);
+
+                    foreach (var listing in listings)
+                    {
+                        var provider = listing.Provider;
+                        if (unloadedProviders is not null && unloadedProviders.Contains(provider.Name))
+                        {
+                            continue;
+                        }
+
+                        if (listing.Failure is null)
+                        {
+                            var kept = unloadedPackages is null
+                                ? listing.Sources
+                                : listing.Sources.Where(s => !IsUnloadedSource(s)).ToList();
+                            _lastKnown[provider.Name] = kept;
+                            sources.AddRange(kept);
+
+                            foreach (var source in kept.Where(s => s.Status != SourceStatus.Disabled))
+                            {
+                                healthReports.Add((source.Id, source.Status == SourceStatus.Ok ? "ok" : "error", source.StatusMessage));
+                            }
+
+                            continue;
+                        }
+
+                        var failure = listing.Failure;
+                        var previous = _lastKnown.GetValueOrDefault(provider.Name) ?? [];
+                        if (unloadedPackages is not null && previous.Any(IsUnloadedSource))
+                        {
+                            previous = previous.Where(s => !IsUnloadedSource(s)).ToList();
+                            _lastKnown[provider.Name] = previous;
+                        }
+
+                        _logger.LogWarning(failure,
+                            "Could not list the sources of {Provider}; keeping {Count} known source(s).", provider.Name, previous.Count);
+                        sources.AddRange(previous);
+                        errors.Add(new SourceProviderError(provider.Name, failure.Message, previous.Count));
+
+                        // Every source of the provider is affected; before any is known, the
+                        // provider itself is reported (e.g. a rejected Prowlarr key at startup).
+                        var status = failure is SourceException { Kind: var kind }
+                            ? kind switch
+                            {
+                                SourceErrorKind.AuthFailed => "auth_failed",
+                                SourceErrorKind.Challenge => "challenge",
+                                _ => "error",
+                            }
+                            : "error";
+                        foreach (var id in previous.Count > 0 ? previous.Select(s => s.Id) : [provider.Name])
+                        {
+                            healthReports.Add((id, status, failure.Message));
+                        }
+                    }
+
+                    snapshot = new Snapshot(sources, errors, _timeProvider.GetUtcNow());
+                    _snapshot = snapshot;
+                }
+
+                foreach (var (id, status, message) in healthReports)
+                {
+                    _health.Report(id, status, message);
+                }
+
+                return snapshot;
+            }
+            finally
+            {
+                lock (_stateLock)
+                {
+                    _refreshing = false;
+                    _unloadedDuringRefresh.Clear();
+                }
+            }
         }
         finally
         {

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Convy.Services.Files;
 
 /// <summary>Queries persisted linked file entries with optional filtering.</summary>
@@ -13,10 +15,14 @@ public interface IFileEntryQueryService
 /// <summary>Filter for <see cref="IFileEntryQueryService.QueryAsync"/>. Fields combine with AND.</summary>
 public class FileEntryFilter
 {
+    /// <summary>Exact downloader provider name (case-insensitive, e.g. qbittorrent, slskd, opds).</summary>
+    public string? Provider { get; set; }
+
     /// <summary>Exact info hash.</summary>
     public string? InfoHash { get; set; }
 
     /// <summary>Substring match on torrent name.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? TorrentName { get; set; }
 
     /// <summary>Substring match on file path or target path.</summary>
@@ -38,9 +44,11 @@ public class FileEntryFilter
 /// <summary>A linked file entry projected for the API.</summary>
 public class FileEntryDto
 {
+    public required string Provider { get; set; }
     public required string InfoHash { get; set; }
     public required string FilePath { get; set; }
     public required string TargetPath { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? TorrentName { get; set; }
     public DateTimeOffset LinkedDate { get; set; }
 }

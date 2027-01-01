@@ -115,8 +115,8 @@ public sealed class AboutService
     /// <summary>The top-level configuration sections Convy reads.</summary>
     public static readonly IReadOnlyList<string> Sections =
     [
-        "ConnectionStrings", "Convy", "QBitTorrent", "UserSettings", "Extensions", "Gallery", "Captcha", "Slskd", "Opds", "Mcp", "Ui",
-        "Categories", "Search", "Files", "Jobs", "Webhooks", "IpAccessControl", "TorrentMetadata", "Serilog",
+        "ConnectionStrings", "Convy", "Sync", "QBitTorrent", "UserSettings", "Extensions", "Gallery", "Captcha", "Slskd", "Opds", "Mcp", "Ui",
+        "Categories", "Search", "Files", "Jobs", "Webhooks", "WebhookDelivery", "IpAccessControl", "TorrentMetadata", "Serilog",
     ];
 
     private readonly IConfigurationInspector _configuration;

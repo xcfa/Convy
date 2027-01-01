@@ -268,7 +268,7 @@ public sealed class SearchService
         for (var q = 0; q < queries.Count; q++)
         {
             queryTasks.Add(SearchOneAsync(
-                source, new SearchRequest(queries[q], category.SearchSettings), q, source.Timeout ?? defaultTimeout, cancellationToken));
+                source, new SearchRequest(queries[q], category.SearchSettings), q, SourceCallRunner.ResolveTimeout(source, defaultTimeout), cancellationToken));
         }
 
         var outcomes = await Task.WhenAll(queryTasks).ConfigureAwait(false);
@@ -346,24 +346,25 @@ public sealed class SearchService
     private async Task<QueryOutcome> SearchOneAsync(
         IContentSource source, SearchRequest request, int queryIndex, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout);
-        // A bot check is waited for only while the search can still say which check it is.
-        using var waits = CallBudget.Within(timeout);
-
         var results = new List<ContentInfo>();
         try
         {
-            await foreach (var content in source.SearchAsync(request, deadline.Token).WithCancellation(deadline.Token).ConfigureAwait(false))
+            // A bot check is waited for only while the search can still say which check it is.
+            await SourceCallRunner.RunWithinBudgetAsync(timeout, async deadlineToken =>
             {
-                results.Add(content);
-            }
+                await foreach (var content in source.SearchAsync(request, deadlineToken).WithCancellation(deadlineToken).ConfigureAwait(false))
+                {
+                    results.Add(content);
+                }
+
+                return true;
+            }, cancellationToken).ConfigureAwait(false);
 
             return new QueryOutcome(source, queryIndex, results, SourceSearchStatus.Ok, null);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (SourceTimeoutException ex)
         {
-            return new QueryOutcome(source, queryIndex, results, SourceSearchStatus.Timeout, $"No answer within {timeout.TotalSeconds:0} s.");
+            return new QueryOutcome(source, queryIndex, results, SourceSearchStatus.Timeout, $"No answer within {ex.Timeout.TotalSeconds:0} s.");
         }
         catch (SourceException ex)
         {
