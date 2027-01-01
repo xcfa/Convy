@@ -2,12 +2,18 @@ using Convy.Data.Context;
 using Convy.Infrastructure.Helpers;
 using Convy.PathExpressions.Mappings;
 using Convy.Services.Downloads;
+using Convy.Services.Files;
 using Convy.Services.Jobs;
+using Convy.Services.Linking;
 using Convy.Services.Rules;
+using Convy.Services.Storage;
+using Convy.Services.Sync;
+using Convy.Services.Tracking;
 using Convy.Services.Webhooks;
 using Convy.Sources;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace Convy.Services.Tests;
@@ -284,4 +290,56 @@ internal sealed class StaticOptions<T> : IOptionsMonitor<T>
     public T Get(string? name) => CurrentValue;
 
     public IDisposable? OnChange(Action<T, string?> listener) => null;
+}
+
+internal static class TestFactories
+{
+    public static JobService CreateJobService(
+        IDownloaderResolver downloaders,
+        IRulesProvider rules,
+        IJobStore store,
+        JobTransitions transitions,
+        IFileSystemInspector fileSystem,
+        IFileLinker fileLinker,
+        IOptionsMonitor<JobOptions> options,
+        TimeProvider time)
+    {
+        var queries = new JobQueryService(
+            downloaders, store, options, time, NullLogger<JobQueryService>.Instance);
+        var preflight = new JobPreflightService(
+            downloaders, store, fileSystem, options, NullLogger<JobPreflightService>.Instance);
+        var commands = new JobCommandService(
+            downloaders, rules, store, transitions, preflight, fileSystem, fileLinker, options, time,
+            NullLogger<JobCommandService>.Instance);
+        return new JobService(queries, commands);
+    }
+
+    public static SyncCycleService CreateSyncCycleService(
+        IDownloaderResolver downloaders,
+        IDbContextFactory<ConvyDbContext> db,
+        IRulesProvider rules,
+        IDownloadStateTracker tracker,
+        FileLinkingService linkingService,
+        IWebhookNotifier webhooks,
+        IJobStore jobs,
+        JobTransitions transitions,
+        IOptionsMonitor<JobOptions> jobOptions,
+        IFileSystemInspector fs,
+        StorageLayoutValidator storageValidator,
+        SyncStatusTracker syncStatus,
+        TimeProvider time,
+        IFileEntryStore? fileEntryStore = null)
+    {
+        var fileEntries = fileEntryStore ?? new EfFileEntryStore(db);
+        var transaction = new PlacementTransaction(db, fileEntries, transitions, tracker);
+        var handoff = new JobHandoffService(
+            jobs, fileEntries, linkingService, transaction, jobOptions, NullLogger<JobHandoffService>.Instance);
+        var jobPlacement = new JobPlacementService(
+            fileEntries, linkingService, transaction, handoff, jobOptions, fs, time, NullLogger<JobPlacementService>.Instance);
+        var manualPlacement = new ManualPlacementService(
+            fileEntries, linkingService, transaction, fs, NullLogger<ManualPlacementService>.Instance);
+        return new SyncCycleService(
+            downloaders, rules, tracker, webhooks, jobs, transitions, jobPlacement, manualPlacement,
+            jobOptions, storageValidator, syncStatus, time, NullLogger<SyncCycleService>.Instance);
+    }
 }

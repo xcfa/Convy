@@ -78,6 +78,9 @@ public sealed class ProcessingApiTests : IAsyncLifetime
         builder.Services.AddOptions<GalleryOptions>().Bind(builder.Configuration.GetSection(GalleryOptions.SectionName));
         builder.Services.AddOptions<SearchOptions>().Bind(builder.Configuration.GetSection(SearchOptions.SectionName));
         builder.Services.AddOptions<McpOptions>().Bind(builder.Configuration.GetSection(McpOptions.SectionName));
+        builder.Services.AddSingleton<JobQueryService>();
+        builder.Services.AddSingleton<JobPreflightService>();
+        builder.Services.AddSingleton<JobCommandService>();
         builder.Services.AddSingleton<JobService>();
         builder.Services.AddSingleton<CategoryCatalog>();
         builder.Services.AddSingleton<MediaCatalogService>();

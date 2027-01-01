@@ -36,7 +36,7 @@ public sealed class SyncCycleServiceTests : IDisposable
     {
         _jobs = new EfJobStore(_db);
         var resolver = new DownloaderResolver([_downloader]);
-        _cycle = new SyncCycleService(
+        _cycle = TestFactories.CreateSyncCycleService(
             resolver,
             _db,
             _rules,
@@ -49,8 +49,7 @@ public sealed class SyncCycleServiceTests : IDisposable
             _fs,
             new StorageLayoutValidator(resolver, _fs, _storage, new StaticOptions<JobOptions>(_jobOptions), _time, NullLogger<StorageLayoutValidator>.Instance),
             _syncStatus,
-            _time,
-            NullLogger<SyncCycleService>.Instance);
+            _time);
     }
 
     public void Dispose() => _db.Dispose();
@@ -733,12 +732,12 @@ public sealed class SyncCycleServiceTests : IDisposable
             "/data/downloads/opds", store, new Downloaders.Opds.OpdsDownloadQueue(), _time,
             NullLogger<Downloaders.Opds.OpdsDownloader>.Instance);
         var resolver = new DownloaderResolver([opds]);
-        var cycle = new SyncCycleService(
+        var cycle = TestFactories.CreateSyncCycleService(
             resolver, _db, _rules, new DownloadStateTracker(new EfDownloadStateStore(_db)),
             new FileLinkingService(_fs, NullLogger<FileLinkingService>.Instance), _webhooks, _jobs,
             new JobTransitions(_jobs, _events), new StaticOptions<JobOptions>(_jobOptions), _fs,
             new StorageLayoutValidator(resolver, _fs, _storage, new StaticOptions<JobOptions>(_jobOptions), _time, NullLogger<StorageLayoutValidator>.Instance),
-            new SyncStatusTracker(), _time, NullLogger<SyncCycleService>.Instance);
+            new SyncStatusTracker(), _time);
         _rules.Yaml =
             """
             rules:
@@ -788,12 +787,12 @@ public sealed class SyncCycleServiceTests : IDisposable
     {
         var slskd = new FakeDownloader(DownloadProviders.Slskd, Sources.Protocol.Soulseek) { DownloadDirectory = "/data/slskd" };
         var resolver = new DownloaderResolver([slskd]);
-        var cycle = new SyncCycleService(
+        var cycle = TestFactories.CreateSyncCycleService(
             resolver, _db, _rules, new DownloadStateTracker(new EfDownloadStateStore(_db)),
             new FileLinkingService(_fs, NullLogger<FileLinkingService>.Instance), _webhooks, _jobs,
             new JobTransitions(_jobs, _events), new StaticOptions<JobOptions>(_jobOptions), _fs,
             new StorageLayoutValidator(resolver, _fs, _storage, new StaticOptions<JobOptions>(_jobOptions), _time, NullLogger<StorageLayoutValidator>.Instance),
-            new SyncStatusTracker(), _time, NullLogger<SyncCycleService>.Instance);
+            new SyncStatusTracker(), _time);
 
         // A rule on Tags comes first: Soulseek items have no tags, so it must be skipped.
         _rules.Yaml =
@@ -872,14 +871,14 @@ public sealed class SyncCycleServiceTests : IDisposable
 
         var gallery = new FakeDownloader(DownloadProviders.Gallery, Convy.Sources.Protocol.Gallery) { DownloadDirectory = "/data/gallery" };
         var resolver = new DownloaderResolver([gallery]);
-        var cycle = new SyncCycleService(
+        var cycle = TestFactories.CreateSyncCycleService(
             resolver, _db, _rules,
             new DownloadStateTracker(new EfDownloadStateStore(_db)),
             new FileLinkingService(_fs, NullLogger<FileLinkingService>.Instance),
             _webhooks, _jobs, new JobTransitions(_jobs, _events), new StaticOptions<JobOptions>(_jobOptions),
             _fs,
             new StorageLayoutValidator(resolver, _fs, _storage, new StaticOptions<JobOptions>(_jobOptions), _time, NullLogger<StorageLayoutValidator>.Instance),
-            _syncStatus, _time, NullLogger<SyncCycleService>.Instance);
+            _syncStatus, _time);
 
         _fs.AddFile("/data/gallery/One/One.cbz");
         gallery.Items["g1"] = new DownloadItem
@@ -1049,14 +1048,14 @@ public sealed class SyncCycleServiceTests : IDisposable
         var throwing = new ThrowingGetItemDownloader(
             FakeDownloader.Item("m-err", DownloadState.Completed, category: "Movies", files: [FakeDownloader.Done("a.mkv")]));
         var resolver = new DownloaderResolver([throwing]);
-        var cycle = new SyncCycleService(
+        var cycle = TestFactories.CreateSyncCycleService(
             resolver, _db, _rules,
             new DownloadStateTracker(new EfDownloadStateStore(_db)),
             new FileLinkingService(_fs, NullLogger<FileLinkingService>.Instance),
             _webhooks, _jobs, new JobTransitions(_jobs, _events), new StaticOptions<JobOptions>(_jobOptions),
             _fs,
             new StorageLayoutValidator(resolver, _fs, _storage, new StaticOptions<JobOptions>(_jobOptions), _time, NullLogger<StorageLayoutValidator>.Instance),
-            _syncStatus, _time, NullLogger<SyncCycleService>.Instance);
+            _syncStatus, _time);
 
         await cycle.RunAsync(CancellationToken.None);
         await cycle.RunAsync(CancellationToken.None);
