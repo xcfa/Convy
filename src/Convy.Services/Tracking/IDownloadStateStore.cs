@@ -1,3 +1,5 @@
+using Convy.Data.Context;
+
 namespace Convy.Services.Tracking
 {
     /// <summary>The persisted last-known state of one download item.</summary>
@@ -12,6 +14,8 @@ namespace Convy.Services.Tracking
         Task<IReadOnlyList<DownloadStateSnapshot>> LoadAllAsync(CancellationToken cancellationToken);
 
         Task UpsertAsync(IReadOnlyCollection<DownloadStateSnapshot> snapshots, CancellationToken cancellationToken);
+
+        Task UpsertAsync(ConvyDbContext db, IReadOnlyCollection<DownloadStateSnapshot> snapshots, CancellationToken cancellationToken);
 
         Task RemoveAsync(string provider, IReadOnlyCollection<string> itemRefs, CancellationToken cancellationToken);
     }

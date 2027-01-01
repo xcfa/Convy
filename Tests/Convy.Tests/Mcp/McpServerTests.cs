@@ -119,6 +119,9 @@ public sealed class McpServerTests : IAsyncLifetime
         builder.Services.AddSingleton<IFileSystemInspector>(sp => sp.GetRequiredService<StubFileSystemInspector>());
         builder.Services.AddSingleton<IFileLinker>(sp => sp.GetRequiredService<StubFileSystemInspector>());
         builder.Services.AddOptions<JobOptions>().Bind(builder.Configuration.GetSection(JobOptions.SectionName));
+        builder.Services.AddSingleton<JobQueryService>();
+        builder.Services.AddSingleton<JobPreflightService>();
+        builder.Services.AddSingleton<JobCommandService>();
         builder.Services.AddSingleton<JobService>();
 
         builder.Services.AddOptions<CategoriesOptions>().Bind(builder.Configuration);

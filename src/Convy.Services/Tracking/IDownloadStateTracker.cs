@@ -1,3 +1,4 @@
+using Convy.Data.Context;
 using Convy.Services.Downloads;
 
 namespace Convy.Services.Tracking
@@ -24,6 +25,21 @@ namespace Convy.Services.Tracking
         /// baseline to the last observed state so they are not re-emitted.
         /// </summary>
         Task ConfirmProcessedAsync(string provider, IEnumerable<string> itemRefs, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Persists the item's observed snapshot on <paramref name="db"/> inside a caller-owned
+        /// transaction without mutating in-memory processed/skipped state yet. Call
+        /// <see cref="CommitProcessed"/> strictly after the transaction commits.
+        /// </summary>
+        Task<DownloadStateSnapshot?> StageProcessedAsync(
+            ConvyDbContext db, string provider, string itemRef, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Advances the in-memory processed baseline and clears any skipped entry for
+        /// <paramref name="snapshot"/>. Synchronous and non-cancellable so post-commit state
+        /// cannot diverge from the database.
+        /// </summary>
+        void CommitProcessed(DownloadStateSnapshot snapshot);
 
         /// <summary>
         /// Marks items that matched no rule as skipped (in-memory only). They are not
