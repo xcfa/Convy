@@ -1,3 +1,4 @@
+using Convy.Data.Context;
 using Convy.Services.Downloads;
 
 namespace Convy.Services.Tracking
@@ -166,6 +167,55 @@ namespace Convy.Services.Tracking
                 }
 
                 await _store.UpsertAsync(dirty, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sync.Release();
+            }
+        }
+
+        public async Task<DownloadStateSnapshot?> StageProcessedAsync(
+            ConvyDbContext db, string provider, string itemRef, CancellationToken cancellationToken)
+        {
+            await _sync.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+            try
+            {
+                await EnsureLoadedAsync(cancellationToken).ConfigureAwait(false);
+
+                var key = new Key(provider, itemRef);
+                if (!_observed.TryGetValue(key, out var observed))
+                {
+                    return null;
+                }
+
+                var snapshot = observed.ToSnapshot(key);
+                if (_processed!.TryGetValue(key, out var processed) && processed == observed)
+                {
+                    return _skipped.ContainsKey(key) ? snapshot : null;
+                }
+
+                await _store.UpsertAsync(db, [snapshot], cancellationToken).ConfigureAwait(false);
+                return snapshot;
+            }
+            finally
+            {
+                _sync.Release();
+            }
+        }
+
+        public void CommitProcessed(DownloadStateSnapshot snapshot)
+        {
+            _sync.Wait();
+
+            try
+            {
+                var key = new Key(snapshot.Provider, snapshot.ItemRef);
+                _skipped.Remove(key);
+                if (_processed is not null)
+                {
+                    _processed[key] = new Snapshot(snapshot.IsDownloaded, snapshot.Size);
+                }
             }
             finally
             {

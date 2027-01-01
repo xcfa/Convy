@@ -6,6 +6,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Convy.Controllers;
+using Convy.Data.Context;
 using Convy.Services;
 using Convy.Services.Diagnostics;
 using Convy.Services.Downloads;
@@ -430,11 +431,13 @@ public sealed class UiSseTests : IAsyncLifetime
         public Task<IReadOnlyList<JobRecord>> CreateGroupAsync(IReadOnlyList<JobRecord> releases, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<JobRecord?> GetAsync(int id, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<IReadOnlyList<JobRecord>> GetGroupAsync(int groupId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<JobRecord>> GetGroupAsync(ConvyDbContext db, int groupId, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<JobRecord?> FindActiveAsync(string provider, string itemRef, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<IReadOnlyList<IReadOnlyList<JobRecord>>> ListGroupsAsync(int limit, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<IReadOnlyList<JobRecord>> GetPlacementJobsAsync(string provider, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<IReadOnlyDictionary<string, JobRecord>> GetLatestByItemRefsAsync(string provider, IReadOnlyCollection<string> itemRefs, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<bool> TryUpdateAsync(JobRecord updated, JobStatus expectedStatus, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool> TryUpdateAsync(ConvyDbContext db, JobRecord updated, JobStatus expectedStatus, CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
     private sealed class StaticOptionsMonitor<T>(T value) : IOptionsMonitor<T>

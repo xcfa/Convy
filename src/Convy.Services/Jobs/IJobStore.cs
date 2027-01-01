@@ -1,3 +1,5 @@
+using Convy.Data.Context;
+
 namespace Convy.Services.Jobs;
 
 /// <summary>
@@ -21,6 +23,12 @@ public interface IJobStore
 
     /// <summary>The releases of job <paramref name="groupId"/>, oldest first; empty when there is no such job.</summary>
     Task<IReadOnlyList<JobRecord>> GetGroupAsync(int groupId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The releases of job <paramref name="groupId"/> read on <paramref name="db"/>, oldest first;
+    /// participates in the caller's open transaction.
+    /// </summary>
+    Task<IReadOnlyList<JobRecord>> GetGroupAsync(ConvyDbContext db, int groupId, CancellationToken cancellationToken);
 
     /// <summary>The newest release of the item that is not finished, or <c>null</c>.</summary>
     Task<JobRecord?> FindActiveAsync(string provider, string itemRef, CancellationToken cancellationToken);
@@ -53,4 +61,10 @@ public interface IJobStore
     /// <paramref name="expectedStatus"/>. Returns <c>false</c> when another writer got there first.
     /// </summary>
     Task<bool> TryUpdateAsync(JobRecord updated, JobStatus expectedStatus, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Saves <paramref name="updated"/> on <paramref name="db"/> only if the stored status is still
+    /// <paramref name="expectedStatus"/>. Participates in the caller's open transaction.
+    /// </summary>
+    Task<bool> TryUpdateAsync(ConvyDbContext db, JobRecord updated, JobStatus expectedStatus, CancellationToken cancellationToken);
 }

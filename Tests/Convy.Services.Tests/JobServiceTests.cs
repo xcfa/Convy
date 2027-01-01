@@ -31,7 +31,7 @@ public sealed class JobServiceTests : IDisposable
     {
         _store = new EfJobStore(_db);
         _downloader.OnAdd = p => FakeDownloader.Item(((TorrentPayload)p).InfoHash, DownloadState.Queued, category: "Movies");
-        _service = new JobService(
+        _service = TestFactories.CreateJobService(
             new DownloaderResolver([_downloader]),
             _rules,
             _store,
@@ -39,8 +39,7 @@ public sealed class JobServiceTests : IDisposable
             _fs,
             _fs,
             new StaticOptions<JobOptions>(_options),
-            _time,
-            NullLogger<JobService>.Instance);
+            _time);
     }
 
     public void Dispose() => _db.Dispose();
@@ -364,7 +363,7 @@ public sealed class JobServiceTests : IDisposable
     {
         _options.DownloaderQueryTimeoutSeconds = 0.15;
         var hung = new HangingDownloader(DownloadProviders.Slskd, Protocol.Soulseek);
-        var service = new JobService(
+        var service = TestFactories.CreateJobService(
             new DownloaderResolver([_downloader, hung]),
             _rules,
             _store,
@@ -372,8 +371,7 @@ public sealed class JobServiceTests : IDisposable
             _fs,
             _fs,
             new StaticOptions<JobOptions>(_options),
-            _time,
-            NullLogger<JobService>.Instance);
+            _time);
 
         var healthyJob = await service.StartAsync(Request(), CancellationToken.None);
         _downloader.Items["abc"] = FakeDownloader.Item("abc", DownloadState.Downloading, size: 1000, downloaded: 300);
@@ -405,7 +403,7 @@ public sealed class JobServiceTests : IDisposable
     {
         _options.DownloaderQueryTimeoutSeconds = 30;
         var hung = new HangingDownloader(DownloadProviders.Slskd, Protocol.Soulseek);
-        var service = new JobService(
+        var service = TestFactories.CreateJobService(
             new DownloaderResolver([_downloader, hung]),
             _rules,
             _store,
@@ -413,8 +411,7 @@ public sealed class JobServiceTests : IDisposable
             _fs,
             _fs,
             new StaticOptions<JobOptions>(_options),
-            _time,
-            NullLogger<JobService>.Instance);
+            _time);
 
         var slskdReq = Request() with { Payload = new SoulseekPayload("alice", "album1", [new("a.mp3", 100)]), Title = "Album 1" };
         var started = await service.StartAsync(slskdReq, CancellationToken.None);
@@ -503,7 +500,7 @@ public sealed class JobServiceTests : IDisposable
             }
 
             var store = new EfJobStore(dbFactory);
-            var service = new JobService(
+            var service = TestFactories.CreateJobService(
                 new DownloaderResolver([_downloader]),
                 _rules,
                 store,
@@ -511,8 +508,7 @@ public sealed class JobServiceTests : IDisposable
                 _fs,
                 _fs,
                 new StaticOptions<JobOptions>(_options),
-                _time,
-                NullLogger<JobService>.Instance);
+                _time);
 
             var now = _time.Now;
             var created = await store.CreateAsync(new JobRecord

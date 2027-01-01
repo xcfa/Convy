@@ -28,6 +28,14 @@ namespace Convy.Services.Tracking
                 return;
 
             await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            await UpsertAsync(db, snapshots, cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task UpsertAsync(
+            ConvyDbContext db, IReadOnlyCollection<DownloadStateSnapshot> snapshots, CancellationToken cancellationToken)
+        {
+            if (snapshots.Count == 0)
+                return;
 
             foreach (var group in snapshots.GroupBy(s => s.Provider))
             {

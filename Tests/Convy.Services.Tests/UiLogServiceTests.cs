@@ -1,3 +1,4 @@
+using Convy.Data.Context;
 using Convy.Services.Diagnostics;
 using Convy.Services.Downloads;
 using Convy.Services.Jobs;
@@ -170,11 +171,13 @@ public sealed class UiLogServiceTests : IDisposable
         public Task<IReadOnlyList<JobRecord>> CreateGroupAsync(IReadOnlyList<JobRecord> releases, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<JobRecord?> GetAsync(int id, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<IReadOnlyList<JobRecord>> GetGroupAsync(int groupId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<JobRecord>> GetGroupAsync(ConvyDbContext db, int groupId, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<JobRecord?> FindActiveAsync(string provider, string itemRef, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<IReadOnlyList<IReadOnlyList<JobRecord>>> ListGroupsAsync(int limit, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<IReadOnlyDictionary<JobStatus, int>> CountByStatusAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<IReadOnlyList<JobRecord>> GetPlacementJobsAsync(string provider, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<IReadOnlyDictionary<string, JobRecord>> GetLatestByItemRefsAsync(string provider, IReadOnlyCollection<string> itemRefs, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<bool> TryUpdateAsync(JobRecord updated, JobStatus expectedStatus, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool> TryUpdateAsync(ConvyDbContext db, JobRecord updated, JobStatus expectedStatus, CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 }
