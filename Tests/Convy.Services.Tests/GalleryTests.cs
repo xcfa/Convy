@@ -28,9 +28,10 @@ internal sealed class GalleryHarness : IDisposable
         Downloader = new GalleryDownloader(Downloads, Store, Queue, Time, NullLogger<GalleryDownloader>.Instance);
         Runner = new GalleryDownloadRunner(Store, Registry, Queue, new StaticOptions<GalleryOptions>(Options), Time, NullLogger<GalleryDownloadRunner>.Instance);
         JobStore = new EfJobStore(Db);
+        var fakeFs = new FakeFileSystem();
         Jobs = new JobService(
             new DownloaderResolver([Downloader]), new FakeRules(), JobStore, new JobTransitions(JobStore, new RecordingJobEvents()),
-            new FakeFileSystem(), new StaticOptions<JobOptions>(new JobOptions()), Time, NullLogger<JobService>.Instance);
+            fakeFs, fakeFs, new StaticOptions<JobOptions>(new JobOptions()), Time, NullLogger<JobService>.Instance);
         var categories = new Dictionary<string, CategoryOptions>(StringComparer.OrdinalIgnoreCase)
         {
             ["manga"] = new CategoryOptions { Description = "Manga", QbittorrentCategory = "Manga", Sources = ["test-gallery"] },

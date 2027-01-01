@@ -140,10 +140,12 @@ public class Program
 		builder.Services.AddSingleton<IValidateOptions<QBitTorrentConnectionSettings>, ValidateQBitTorrentConnectionSettings>();
 
 		var connectionString = builder.Configuration.GetConnectionString("SQLite");
+		var sqlitePragmaInterceptor = new SqlitePragmaConnectionInterceptor();
 
 		builder.Services.AddDbContextFactory<ConvyDbContext>(dbBuilder =>
 		{
 			dbBuilder.UseSqlite(connectionString);
+			dbBuilder.AddInterceptors(sqlitePragmaInterceptor);
 
 			// SQL command logging is noisy at Information (every query + migration DDL).
 			// Emit it at Debug so it only shows when the log level is lowered on purpose.
@@ -162,6 +164,7 @@ public class Program
 		{
 			dbBuilder.UseSqlite(connectionString,
 				sqlite => sqlite.MigrationsHistoryTable("__EFMigrationsHistorySettings"));
+			dbBuilder.AddInterceptors(sqlitePragmaInterceptor);
 
 			dbBuilder.ConfigureWarnings(w => w.Log((RelationalEventId.CommandExecuted, LogLevel.Debug)));
 
@@ -208,19 +211,24 @@ public class Program
 		builder.Services.AddSingleton<JobTransitions>();
 		builder.Services.AddSingleton<JobService>();
 
-		// Webhooks: the `linked` batch after each sync cycle, plus single events (job status,
-		// source errors) delivered with retries by a background dispatcher. The configuration
-		// is read on every send, so edits to configuration.yml apply without a restart.
-		builder.Services.Configure<List<WebhookConfig>>(builder.Configuration.GetSection("Webhooks"));
+		// Webhooks: linked batches, job status changes, and source errors are persisted to the
+		// SQLite outbox and delivered by isolated per-webhook workers with retries. The configuration
+		// is reloaded on file changes without a restart, keeping the previous good config on errors.
+		builder.Services
+			.AddOptions<WebhookDeliveryOptions>()
+			.Bind(builder.Configuration.GetSection(WebhookDeliveryOptions.SectionName));
 		// Webhooks created in the web UI live in the database and are used alongside these.
-		builder.Services.AddSingleton<WebhookConfigSource>();
-		builder.Services.AddSingleton<IWebhookStore, EfWebhookStore>();
-		builder.Services.AddSingleton<WebhookCatalog>();
-		builder.Services.AddSingleton<Func<IReadOnlyList<WebhookConfig>>>(sp =>
+		builder.Services.AddSingleton(sp =>
 		{
-			var catalog = sp.GetRequiredService<WebhookCatalog>();
-			return () => catalog.Active;
+			var configuration = sp.GetRequiredService<IConfiguration>();
+			return new WebhookConfigSource(
+				() => configuration.GetSection("Webhooks").Get<List<WebhookConfig>>() ?? [],
+				sp.GetRequiredService<ILogger<WebhookConfigSource>>(),
+				configuration);
 		});
+		builder.Services.AddSingleton<IWebhookStore, EfWebhookStore>();
+		builder.Services.AddSingleton<IWebhookOutboxStore, EfWebhookOutboxStore>();
+		builder.Services.AddSingleton<WebhookCatalog>();
 		builder.Services.AddSingleton(sp => new WebhookSender(
 			new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
 			{
@@ -228,10 +236,10 @@ public class Program
 				Timeout = TimeSpan.FromSeconds(30),
 			},
 			sp.GetRequiredService<ILogger<WebhookSender>>()));
-		builder.Services.AddSingleton<IWebhookNotifier, WebhookNotifier>();
-		builder.Services.AddSingleton(new WebhookDeliveryOptions());
 		builder.Services.AddSingleton<WebhookEventDispatcher>();
 		builder.Services.AddSingleton<IWebhookEventQueue>(sp => sp.GetRequiredService<WebhookEventDispatcher>());
+		builder.Services.AddSingleton<IWebhookOutboxSignal>(sp => sp.GetRequiredService<WebhookEventDispatcher>());
+		builder.Services.AddSingleton<IWebhookNotifier, WebhookNotifier>();
 		builder.Services.AddHostedService<WebhookDispatchWorker>();
 		builder.Services.AddSingleton<ISourceHealth, SourceHealthMonitor>();
 
@@ -335,6 +343,7 @@ public class Program
 		}
 
 		builder.Services.AddSingleton<GalleryApiService>();
+		builder.Services.AddSingleton<ProcessingApiService>();
 
 		// Sources are listed in the background, so pages and searches never wait for the providers.
 		builder.Services.AddSingleton<SourceRegistry>();

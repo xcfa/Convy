@@ -202,12 +202,28 @@ as before):
 
 | Event | When | Body |
 | --- | --- | --- |
-| `linked` | once per sync cycle, if something was placed or failed | `{ "linked": [...], "errors": [...] }` (below); items of agent jobs also carry `job_id` and `provider` |
+| `linked` | once per sync cycle, if something was placed or failed | `{ "event": "linked", "linked": [...], "errors": [...] }` (below); items of agent jobs also carry `job_id` and `provider` |
 | `job_status` | on every job status change, one POST each (one per job, however many releases it has) | see below |
-| `source_error` | a source turns `auth_failed` or `error` | `{ "event", "source", "status", "message" }` |
+| `source_error` | a source turns `auth_failed`, `challenge`, or `error` | `{ "event", "source", "status", "message" }` |
 
-`job_status` and `source_error` are delivered in order by a background queue and retried up to
-5 times with a growing delay. `job_status` body (`files` lists at most 200 placed files;
+All webhook events (`linked`, `job_status`, `source_error`) are persisted into the SQLite
+`WebhookOutbox` table before delivery, so events survive restarts and `linked` never blocks
+a sync cycle. Each webhook is delivered in strict FIFO order by its own isolated background
+worker with exponential backoff retries (a slow or failing endpoint does not delay healthy
+webhooks). Target URLs and headers are resolved live on every attempt and secret header
+values are never stored in the outbox. Delivery settings can be configured (and hot-reloaded)
+under `webhookDelivery:` in `configuration.yml`:
+
+```yaml
+webhookDelivery:
+  max_retries: 5             # retries after a failed attempt (0 = no retries)
+  first_retry_delay_sec: 2   # initial retry delay; doubles on each retry
+  max_retry_delay_sec: 300   # cap for exponential backoff
+  poll_interval_sec: 5       # fallback outbox scan interval
+  retention_days: 7          # days to keep delivered/failed/cancelled rows
+```
+
+`job_status` body (`files` lists at most 200 placed files;
 `files_total` has the full count):
 
 ```json
@@ -271,8 +287,9 @@ webhooks:
 Auth*). Header values are secrets: the web UI shows only the names (leave a value empty when
 editing to keep it), the About page and the database view hide them. Pass a value as a Docker
 secret named after its key, e.g. `Webhooks__0__headers__0__value`. Headers HTTP or Convy set
-themselves (`Host`, `Content-Type`, `Content-Length`, `X-Convy-Test`, …) cannot be overridden; an
-invalid header in `configuration.yml` is left out with a warning in the log.
+themselves (`Host`, `Content-Type`, `Content-Length`, `X-Convy-Test`, …) cannot be overridden;
+invalid or duplicate headers in `configuration.yml` are validated and stripped on config
+load/reload with an error in the log (without logging values), while keeping the webhook active.
 
 The `linked` webhook fires once at the end of each sync cycle if at least one item was linked
 or an error occurred. The request is a single POST with a JSON body containing all
@@ -296,10 +313,11 @@ webhooks:
     url: https://example.com/hook
 ```
 
-The POST body is always a JSON object with two arrays:
+The POST body is always a JSON object with `event` set to `"linked"` and two arrays:
 
 ```json
 {
+  "event": "linked",
   "linked": [
     {"category": "Movies", "torrent": "My Film"},
     {"category": "Anime", "torrent": "Show S02"}
@@ -310,7 +328,8 @@ The POST body is always a JSON object with two arrays:
 }
 ```
 
-Each param maps a torrent property to a field in each `linked` item:
+Each param maps a torrent property to a field in each `linked` item (or, for `Query`, appends
+a repeated query parameter such as `?key=v1&key=v2` for each linked item):
 
 | Field | Description |
 | --- | --- |
@@ -426,8 +445,13 @@ this setup; edit the "Release preferences" section to change them.
 | `search_next` | `search_id` | results of the next batch of sources, `has_more` |
 | `list_files` | `result_id`, `path?`, `glob?`, `offset?` | top-level tree with per-directory summary, one expanded directory, or glob matches; or `status: timeout` |
 | `download` | `category`, and `result_id` + `subpath?`, `include[]?`, `exclude[]?` for one result, or `releases[]` (each `{result_id, subpath?, include?, exclude?}`) for several as one job; `instruction?` to have the files processed afterwards | `job_id`, expected path, rule and instruction, file count and size; per release with `releases` |
-| `get_jobs` | `status?`, `limit?` | jobs with status, progress, speed, path, and for handed-off jobs instruction and destination (active jobs are read from the client directly) |
-| `cancel_job` | `job_id` | stops the download; data and links are kept |
+| `get_jobs` | `status?`, `limit?` | jobs with status, progress, speed, path, and for handed-off jobs instruction and destination (active downloads are read from the client directly) |
+| `get_job` | `job_id` | live state of a single job |
+| `get_pending_jobs` | `limit?` | jobs in `handed_off` status waiting for post-processing |
+| `claim_job` | `job_id`, `force?` | claims a `handed_off` / `processing_failed` (or `processing` with `force: true`) job for post-processing |
+| `complete_job` | `job_id`, `cleanup?`, `path?` | marks a `processing` or `handed_off` job `completed` and optionally cleans up `<processing_path>/<job_id>` |
+| `fail_job` | `job_id`, `error`, `cleanup?` | marks a `processing` or `handed_off` job `processing_failed` with an error (`cleanup` defaults to `false`) |
+| `cancel_job` | `job_id` | stops unfinished downloads (data and links kept), or cancels `handed_off` / `processing` post-processing and cleans up the staging folder without touching seeding files |
 
 Responses are compact JSON; a rejected request (unknown category, invalid sub-path, a pattern
 that matches nothing, …) comes back as a tool error with the reason.
@@ -442,7 +466,8 @@ that matches nothing, …) comes back as a tool error with the reason.
 3. Results are merged — torrents by info hash across sources and variants, keeping every
    source and matched variant — and sorted by source priority, then by seeders. A step
    returns at most `search.max_results` results ("shown N of M").
-4. Each source reports `ok`, `empty`, `timeout`, `auth_failed` or `error`. A Prowlarr indexer
+4. Each source reports `ok`, `empty`, `timeout`, `auth_failed`, `challenge` or `error` (`challenge`
+   includes `challenge_url` and `challenge_id` when available). A Prowlarr indexer
    that answers with nothing but is failing (it shows up in Prowlarr's indexer status) is
    reported as `error`, not `empty`. A category's `options` pass a source what its package
    documents (Prowlarr's Newznab `categories`, slskd's file `extensions`, …), by the id of the
@@ -556,9 +581,13 @@ through a small REST API behind the MCP key (`MCP__APIKEY`, as `X-Api-Key` or
 | `GET /api/v1/sources` | the gallery sources: `id`, `name`, `status`, `domains`, `nsfw`, `languages`, `defaultAgeRating`, `canSearch`, `filters` |
 | `GET /api/v1/sources/{id}/search?q=&language=&page=&<filter>=` | a page of releases (`items`, `nextPage`); an empty `q` is the site's front page; any other parameter is a filter of the source's `filters` |
 | `GET /api/v1/sources/{id}/resolve?url=` | the release a link of the site points to (`404` when the source has none) |
+| `GET /api/v1/jobs?status=&limit=` | lists jobs, optionally filtered by status (default limit 20, max 100); `400` on unknown status |
 | `POST /api/v1/jobs` `{ "sourceId", "contentId", "category"? }` | starts a download job (or returns the running one for the same release): `jobId` |
 | `GET /api/v1/jobs/{id}` | `status`, `title`, `pagesDone`, `pagesTotal`, `sizeBytes`, `archiveReady`, `error` |
 | `GET /api/v1/jobs/{id}/archive` | streams the CBZ once `archiveReady` is true (range requests supported) |
+| `POST /api/v1/jobs/{id}/claim` `{ "force"? }` | claims a `handed_off` / `processing_failed` (or `processing` with `force: true`) job for post-processing (`200` `JobDto`, `404` unknown job, `409` invalid state / conflict) |
+| `POST /api/v1/jobs/{id}/complete` `{ "cleanup"?, "path"? }` | marks a `processing` or `handed_off` job `completed` and optionally cleans up `<processing_path>/<job_id>` (`200` `{ "job", "cleaned_up" }`) |
+| `POST /api/v1/jobs/{id}/fail` `{ "error", "cleanup"? }` | marks a `processing` or `handed_off` job `processing_failed` (`200` `{ "job", "cleaned_up" }`, `400` missing error) |
 | `/api/captcha/…` | the API of the service of checks, relayed with Convy's key (see [Bot checks](#bot-checks-and-captchas)) |
 
 Errors follow RFC 7807 `ProblemDetails` (`application/problem+json` with `type`, `title`,
@@ -704,9 +733,12 @@ just "the client is done". Seeding continues from the original location.
 | `downloading` | Downloading |
 | `stalled` | No progress for `jobs.stalled_after_min` minutes (no seeds, peer offline), or a client problem that may clear (qBittorrent `error` / `missingFiles`); time in a queue does not count |
 | `placing` | The client finished; placement waits for a sync cycle or a retry |
-| `completed` | Files are at the target path (or left in place, see below) |
+| `handed_off` | Downloaded and staged for post-processing by an external agent |
+| `processing` | Claimed by a post-processing agent |
+| `completed` | Files are at the target path (or post-processing completed) |
 | `failed` | Client error, peer refusal, or `jobs.max_placement_attempts` exhausted |
-| `cancelled` | Cancelled with `cancel_job`; downloaded data and created links are kept |
+| `processing_failed` | Post-processing failed; can be re-claimed with `claim_job` / `POST /api/v1/jobs/{id}/claim` |
+| `cancelled` | Cancelled with `cancel_job`; for active downloads data and links are kept, and for post-processing the staging folder is cleaned up without touching seeding files |
 
 A job can hold **several releases**: `download` with `releases` (e.g. three albums the user
 asked for at once) starts one job, one `job_id`, instead of one per result. Each release is a
@@ -761,17 +793,36 @@ converted to one format and style. Such a job carries an **instruction**, from t
 `download` request (`instruction`), from the matching rule (`instruction:` in `rules.yaml`), or
 both: the rule's comes first, the request's is appended.
 
-A job with an instruction is **handed off** instead of placed:
+A job with an instruction is **handed off** into a closed post-processing loop instead of
+placed directly:
 
-1. Once downloaded, its files are hard-linked into a folder of its own,
-   `<jobs.processing_path>/<job_id>/`, with the download's structure (only the selected files).
-   Without `jobs.processing_path` they stay where the client put them.
-2. The job is `completed`, and its `job_status` webhook carries `instruction`, `path` and `files`
-   (what to process) and `destination`: where the rule would have put them, with the sub-path
-   (`null` when no rule matches).
-3. The rest is up to the receiver, e.g. n8n passing the event to an agent that runs beets and
-   writes the result into `destination`. Convy does not watch the processing folder; clean it up
-   when done.
+1. Once downloaded, its files are staged into `<jobs.processing_path>/<job_id>/` (or
+   `<jobs.processing_path>/<job_id>/<release_id>/` for multi-release jobs to avoid filename
+   collisions) using **Linux copy-on-write reflinks (`ioctl(FICLONE)`)** with automatic
+   fallback to full file copies when the filesystem does not support reflinks or spans mounts.
+   Because staged files are isolated from the seeding files, tools that edit files in place
+   (tag editors, beets, converters) never corrupt the torrent being seeded. Without
+   `jobs.processing_path`, files stay where the client put them.
+2. The job transitions to `handed_off` (not `completed`), and its `job_status` webhook carries
+   `instruction`, `path` and `files` (what to process) and `destination`: where the rule would
+   have put them, with the sub-path (`null` when no rule matches). For multi-release jobs, the
+   `handed_off` event fires once all releases finish downloading/placing.
+3. A processing agent discovers waiting jobs via the `job_status` webhook, `get_pending_jobs`
+   (MCP), or `GET /api/v1/jobs?status=handed_off` (REST), then drives the loop:
+   - **Claim**: `claim_job` / `POST /api/v1/jobs/{id}/claim` transitions `handed_off` (or
+     `processing_failed`, or `processing` with `force: true`) to `processing` using optimistic
+     concurrency (`409` on conflict).
+   - **Complete**: `complete_job` / `POST /api/v1/jobs/{id}/complete` transitions `processing` (or
+     `handed_off`) to `completed`, updates `path` (from `path` if given, else `destination`),
+     and cleans up `<processing_path>/<job_id>` when `cleanup` is enabled (defaults to `true`
+     when `destination` or `path` is set, and `false` otherwise unless `cleanup: true` is
+     passed explicitly).
+   - **Fail**: `fail_job` / `POST /api/v1/jobs/{id}/fail` transitions `processing` (or
+     `handed_off`) to `processing_failed` with `error` (`cleanup` defaults to `false` so the
+     job can be re-claimed).
+   - **Cancel**: `cancel_job` / Web UI Cancel on a `handed_off` or `processing` job marks it
+     `cancelled` and cleans up `<processing_path>/<job_id>` without stopping or touching the
+     seeding download.
 
 The `download` response and the job's events from `queued` on already show the instruction and
 the expected `destination`, a forecast like `expected_path`; both are settled when the files are
@@ -779,15 +830,8 @@ handed off.
 
 ```yaml
 jobs:
-  processing_path: /data/downloads/pending-processing   # same filesystem as the downloads
+  processing_path: /data/downloads/pending-processing   # Btrfs/XFS on same mount for instant CoW reflinks; falls back to copies otherwise
 ```
-
-The files in the processing folder are **hard links to the seeding files**. A tool that
-rewrites a file in place (tag editors, beets with `write: yes` on those files) changes the
-seeding copy too, and the client then reports it as damaged. Have the agent copy what it
-changes into `destination` and leave the processing folder untouched; unchanged files can be
-hard-linked again (`ln`, `cp -l`). How Convy itself could guarantee this is open, see
-[TODO](TODO.md).
 
 ### Immediate placement
 

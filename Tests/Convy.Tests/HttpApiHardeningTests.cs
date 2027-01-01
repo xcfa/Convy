@@ -315,6 +315,9 @@ public sealed class SecurityMiddlewareAndErrorFilterTests
         Assert.Contains("/api/v1/jobs", v1Paths);
         Assert.Contains("/api/v1/jobs/{id}", v1Paths);
         Assert.Contains("/api/v1/jobs/{id}/archive", v1Paths);
+        Assert.Contains("/api/v1/jobs/{id}/claim", v1Paths);
+        Assert.Contains("/api/v1/jobs/{id}/complete", v1Paths);
+        Assert.Contains("/api/v1/jobs/{id}/fail", v1Paths);
         Assert.Contains("/api/v1/files", v1Paths);
         Assert.Contains("/api/v1/sync", v1Paths);
         Assert.Contains("/api/v1/sync/queue", v1Paths);

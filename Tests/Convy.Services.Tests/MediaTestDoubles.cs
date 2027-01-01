@@ -105,6 +105,12 @@ internal sealed class RecordingQueue : IWebhookEventQueue
     {
         lock (Events) Events.Add(webhookEvent);
     }
+
+    public Task EnqueueAsync(WebhookEvent webhookEvent, CancellationToken cancellationToken)
+    {
+        Enqueue(webhookEvent);
+        return Task.CompletedTask;
+    }
 }
 
 internal static class Media

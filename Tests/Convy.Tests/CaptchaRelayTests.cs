@@ -198,6 +198,102 @@ public sealed class CaptchaRelayTests : IAsyncLifetime
         Assert.Contains("403", refused.Message);
     }
 
+    [Fact]
+    public async Task PipeAsyncCompletesCleanlyWhenRequestAbortedDuringCloseGraceWindow()
+    {
+        using var abortCts = new CancellationTokenSource();
+        var pipeCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var outer = new ClosingOnceWebSocket();
+
+        var appBuilder = WebApplication.CreateBuilder();
+        appBuilder.WebHost.UseTestServer();
+        appBuilder.Services.AddSingleton<IOptionsMonitor<CaptchaOptions>>(new Options(new CaptchaOptions { Url = _serviceUrl.AbsoluteUri, Key = "convy-key" }));
+        appBuilder.Services.AddSingleton(sp => new CaptchaRelay(sp.GetRequiredService<IOptionsMonitor<CaptchaOptions>>())
+        {
+            ConnectWebSocket = (_, _, _) => Task.FromResult<WebSocket>(outer),
+        });
+
+        await using var app = appBuilder.Build();
+        app.Use(async (ctx, next) =>
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, abortCts.Token);
+            ctx.RequestAborted = linked.Token;
+            try
+            {
+                await next(ctx);
+            }
+            finally
+            {
+                pipeCompleted.TrySetResult();
+            }
+        });
+        app.UseWebSockets();
+        CaptchaRelay.Map(app);
+        await app.StartAsync();
+
+        var server = app.GetTestServer();
+        using var client = await server.CreateWebSocketClient().ConnectAsync(
+            new Uri(server.BaseAddress, "/api/captcha/solvers/connect"), CancellationToken.None);
+
+        // Outer closes immediately -> PipeAsync forwards Close to client and enters the 5 s close grace delay waiting on client.
+        var received = await client.ReceiveAsync(new byte[16], CancellationToken.None);
+        Assert.Equal(WebSocketMessageType.Close, received.MessageType);
+        Assert.False(pipeCompleted.Task.IsCompleted);
+
+        // Firing http.RequestAborted during the grace window must abort the delay immediately and close cleanly.
+        await abortCts.CancelAsync();
+        await pipeCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(outer.Disposed);
+    }
+
+    private sealed class ClosingOnceWebSocket : WebSocket
+    {
+        private WebSocketState _state = WebSocketState.Open;
+        private bool _sentClose;
+        public bool Disposed { get; private set; }
+
+        public override WebSocketCloseStatus? CloseStatus => _state == WebSocketState.Closed ? WebSocketCloseStatus.NormalClosure : null;
+        public override string? CloseStatusDescription => null;
+        public override WebSocketState State => _state;
+        public override string? SubProtocol => null;
+
+        public override void Abort() => _state = WebSocketState.Aborted;
+
+        public override Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            _state = WebSocketState.Closed;
+            return Task.CompletedTask;
+        }
+
+        public override Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            _state = WebSocketState.CloseSent;
+            return Task.CompletedTask;
+        }
+
+        public override void Dispose()
+        {
+            Disposed = true;
+            _state = WebSocketState.Closed;
+        }
+
+        public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
+        {
+            if (!_sentClose)
+            {
+                _sentClose = true;
+                _state = WebSocketState.CloseReceived;
+                return Task.FromResult(new WebSocketReceiveResult(0, WebSocketMessageType.Close, true, WebSocketCloseStatus.NormalClosure, "bye"));
+            }
+
+            return Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ContinueWith<WebSocketReceiveResult>(
+                _ => throw new OperationCanceledException(cancellationToken), cancellationToken);
+        }
+
+        public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+    }
+
     private static async Task<string> ReceiveTextAsync(WebSocket socket)
     {
         var buffer = new byte[1024];

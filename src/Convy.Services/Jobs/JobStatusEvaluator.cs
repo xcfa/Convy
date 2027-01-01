@@ -24,7 +24,7 @@ public static class JobStatusEvaluator
     /// <param name="stalledAfter">How long without progress makes a download stalled.</param>
     public static JobObservation Observe(JobRecord job, DownloadItem? item, DateTimeOffset now, TimeSpan stalledAfter)
     {
-        if (job.Status.IsTerminal())
+        if (job.Status.IsTerminal() || job.Status.IsPostProcessing())
         {
             return new JobObservation(job.Status, job.LastDownloadedBytes, job.LastProgressAt, job.Error);
         }

@@ -5,7 +5,11 @@ using Convy.Services.Jobs;
 using Convy.Services.Media;
 using Convy.Services.Webhooks;
 using Convy.Sources;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace Convy.Services.Tests;
 
@@ -35,12 +39,78 @@ public class WebhookEventDispatcherTests
         }
     }
 
-    private static WebhookEventDispatcher Create(IReadOnlyList<WebhookConfig> webhooks, FlakyHandler handler, int maxRetries = 5) =>
-        new(() => webhooks,
-            new WebhookSender(new HttpClient(handler), NullLogger<WebhookSender>.Instance),
-            new WebhookDeliveryOptions { MaxRetries = maxRetries, FirstRetryDelay = TimeSpan.FromMilliseconds(1) },
-            TimeProvider.System,
-            NullLogger<WebhookEventDispatcher>.Instance);
+    private sealed class Harness : IDisposable
+    {
+        public OutboxTestDb Db { get; } = new();
+        public FakeTime Time { get; } = new();
+        public WebhookEventDispatcher Dispatcher { get; }
+
+        public Harness(IReadOnlyList<WebhookConfig> webhooks, FlakyHandler handler, int maxRetries = 5)
+        {
+            var catalog = new WebhookCatalog(
+                new WebhookConfigSource(new StaticOptions<List<WebhookConfig>>([.. webhooks]), NullLogger<WebhookConfigSource>.Instance),
+                new EfWebhookStore(Db, Time),
+                NullLogger<WebhookCatalog>.Instance);
+            var outbox = new EfWebhookOutboxStore(Db, Time);
+            var options = new StaticOptions<WebhookDeliveryOptions>(new WebhookDeliveryOptions
+            {
+                MaxRetries = maxRetries,
+                FirstRetryDelaySeconds = 1,
+                MaxRetryDelaySeconds = 10,
+                PollIntervalSeconds = 1,
+            });
+            Dispatcher = new WebhookEventDispatcher(
+                catalog,
+                outbox,
+                new WebhookSender(new HttpClient(handler), NullLogger<WebhookSender>.Instance),
+                options,
+                Time,
+                NullLogger<WebhookEventDispatcher>.Instance);
+        }
+
+        public async Task DrainAsync(params WebhookEvent[] events)
+        {
+            foreach (var evt in events)
+            {
+                await Dispatcher.EnqueueAsync(evt, CancellationToken.None);
+            }
+
+            using var stop = new CancellationTokenSource();
+            var run = Dispatcher.RunAsync(stop.Token);
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                await using var ctx = Db.CreateDbContext();
+                var active = await ctx.WebhookOutbox
+                    .Where(e => e.Status == WebhookOutboxStatus.Pending || e.Status == WebhookOutboxStatus.Delivering)
+                    .ToListAsync();
+                if (active.Count == 0)
+                {
+                    break;
+                }
+
+                var pending = active.Where(e => e.Status == WebhookOutboxStatus.Pending).ToList();
+                if (pending.Count == active.Count)
+                {
+                    var minNext = pending.Min(e => e.NextAttemptAt);
+                    var nowUnix = Time.GetUtcNow().ToUnixTimeSeconds();
+                    if (minNext > nowUnix)
+                    {
+                        Time.Now = DateTimeOffset.FromUnixTimeSeconds(minNext);
+                        Dispatcher.WakeUp();
+                    }
+                }
+
+                await Task.Delay(5);
+            }
+
+            await stop.CancelAsync();
+            await run;
+        }
+
+        public void Dispose() => Db.Dispose();
+    }
 
     private static WebhookEvent JobEvent(string? rule) => new(WebhookEvents.JobStatus, rule is null ? [] : [rule],
         new Dictionary<string, object?> { ["event"] = "job_status", ["job_id"] = "j_1", ["status"] = "completed", ["files"] = new[] { "a", "b" } });
@@ -49,14 +119,14 @@ public class WebhookEventDispatcherTests
     public async Task OnlySubscribedWebhooksReceiveEvents()
     {
         var handler = new FlakyHandler();
-        var dispatcher = Create(
+        using var harness = new Harness(
         [
             new WebhookConfig { Url = "http://legacy/" },                                        // linked only
             new WebhookConfig { Url = "http://jobs/", Events = ["job_status", "source_error"] },
             new WebhookConfig { Url = "http://linked/", Events = ["linked"] },
         ], handler);
 
-        await dispatcher.DeliverAsync(JobEvent("music"), CancellationToken.None);
+        await harness.DrainAsync(JobEvent("music"));
 
         Assert.Equal("jobs", Assert.Single(handler.Requests).Uri.Host);
     }
@@ -65,15 +135,13 @@ public class WebhookEventDispatcherTests
     public async Task NamesFilterJobEventsByRule()
     {
         var handler = new FlakyHandler();
-        var dispatcher = Create(
+        using var harness = new Harness(
         [
             new WebhookConfig { Url = "http://music/", Events = ["job_status"], Names = ["music"] },
             new WebhookConfig { Url = "http://all/", Events = ["job_status"] },
         ], handler);
 
-        await dispatcher.DeliverAsync(JobEvent("movies"), CancellationToken.None);
-        await dispatcher.DeliverAsync(JobEvent(null), CancellationToken.None);
-        await dispatcher.DeliverAsync(JobEvent("music"), CancellationToken.None);
+        await harness.DrainAsync(JobEvent("movies"), JobEvent(null), JobEvent("music"));
 
         Assert.Equal(["all", "all", "all", "music"], handler.Requests.Select(r => r.Uri.Host).Order());
     }
@@ -82,9 +150,9 @@ public class WebhookEventDispatcherTests
     public async Task SourceErrorsIgnoreTheNamesFilter()
     {
         var handler = new FlakyHandler();
-        var dispatcher = Create([new WebhookConfig { Url = "http://ops/", Events = ["source_error"], Names = ["music"] }], handler);
+        using var harness = new Harness([new WebhookConfig { Url = "http://ops/", Events = ["source_error"], Names = ["music"] }], handler);
 
-        await dispatcher.DeliverAsync(new WebhookEvent(WebhookEvents.SourceError, null, new Dictionary<string, object?>()), CancellationToken.None);
+        await harness.DrainAsync(new WebhookEvent(WebhookEvents.SourceError, null, new Dictionary<string, object?>()));
 
         Assert.Single(handler.Requests);
     }
@@ -93,29 +161,38 @@ public class WebhookEventDispatcherTests
     public async Task FailedDeliveryIsRetriedUntilAccepted()
     {
         var handler = new FlakyHandler { FailuresLeft = { ["jobs"] = 3 } };
-        var dispatcher = Create([new WebhookConfig { Url = "http://jobs/", Events = ["job_status"] }], handler);
+        using var harness = new Harness([new WebhookConfig { Url = "http://jobs/", Events = ["job_status"] }], handler);
 
-        await dispatcher.DeliverAsync(JobEvent(null), CancellationToken.None);
+        await harness.DrainAsync(JobEvent(null));
 
         Assert.Equal(4, handler.Requests.Count);
+        await using var ctx = harness.Db.CreateDbContext();
+        var row = Assert.Single(await ctx.WebhookOutbox.ToListAsync());
+        Assert.Equal(WebhookOutboxStatus.Delivered, row.Status);
+        Assert.Equal(4, row.AttemptCount);
     }
 
     [Fact]
     public async Task GivesUpAfterTheMaximumRetries()
     {
         var handler = new FlakyHandler { FailuresLeft = { ["jobs"] = 100 } };
-        var dispatcher = Create([new WebhookConfig { Url = "http://jobs/", Events = ["job_status"] }], handler, maxRetries: 5);
+        using var harness = new Harness([new WebhookConfig { Url = "http://jobs/", Events = ["job_status"] }], handler, maxRetries: 5);
 
-        await dispatcher.DeliverAsync(JobEvent(null), CancellationToken.None);
+        await harness.DrainAsync(JobEvent(null));
 
         Assert.Equal(6, handler.Requests.Count); // first attempt + 5 retries
+        await using var ctx = harness.Db.CreateDbContext();
+        var row = Assert.Single(await ctx.WebhookOutbox.ToListAsync());
+        Assert.Equal(WebhookOutboxStatus.Failed, row.Status);
+        Assert.Equal(6, row.AttemptCount);
+        Assert.NotNull(row.ExpiresAt);
     }
 
     [Fact]
     public async Task ParamsSelectEventFields()
     {
         var handler = new FlakyHandler();
-        var dispatcher = Create([new WebhookConfig
+        using var harness = new Harness([new WebhookConfig
         {
             Url = "http://n8n/hook?x=1",
             Events = ["job_status"],
@@ -127,7 +204,7 @@ public class WebhookEventDispatcherTests
             ],
         }], handler);
 
-        await dispatcher.DeliverAsync(JobEvent(null), CancellationToken.None);
+        await harness.DrainAsync(JobEvent(null));
 
         var (uri, body) = Assert.Single(handler.Requests);
         Assert.Equal("?x=1&s=completed&f=a%2Cb", uri.Query);
@@ -138,17 +215,21 @@ public class WebhookEventDispatcherTests
     public async Task RunDeliversQueuedEventsInOrder()
     {
         var handler = new FlakyHandler();
-        var dispatcher = Create([new WebhookConfig { Url = "http://jobs/", Events = ["job_status"] }], handler);
+        using var harness = new Harness([new WebhookConfig { Url = "http://jobs/", Events = ["job_status"] }], handler);
         using var stop = new CancellationTokenSource();
 
-        var run = dispatcher.RunAsync(stop.Token);
+        var run = harness.Dispatcher.RunAsync(stop.Token);
         for (var i = 0; i < 3; i++)
         {
-            dispatcher.Enqueue(new WebhookEvent(WebhookEvents.JobStatus, null, new Dictionary<string, object?> { ["n"] = i }));
+            harness.Dispatcher.Enqueue(new WebhookEvent(WebhookEvents.JobStatus, null, new Dictionary<string, object?> { ["n"] = i }));
         }
 
-        while (handler.Requests.Count < 3)
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline)
         {
+            int count;
+            lock (handler.Requests) count = handler.Requests.Count;
+            if (count >= 3) break;
             await Task.Delay(10);
         }
 
@@ -159,17 +240,20 @@ public class WebhookEventDispatcherTests
     }
 
     [Fact]
-    public void EventsWithoutSubscribersAreNotQueued()
+    public async Task EventsWithoutSubscribersAreNotQueued()
     {
-        var dispatcher = Create([new WebhookConfig { Url = "http://legacy/" }], new FlakyHandler());
+        using var harness = new Harness([new WebhookConfig { Url = "http://legacy/" }], new FlakyHandler());
 
-        dispatcher.Enqueue(JobEvent(null)); // nobody listens; must neither throw nor block
+        harness.Dispatcher.Enqueue(JobEvent(null)); // nobody listens; must neither throw nor persist
+
+        await using var ctx = harness.Db.CreateDbContext();
+        Assert.Empty(await ctx.WebhookOutbox.ToListAsync());
     }
 }
 
 public class WebhookConfigSourceTests
 {
-    private sealed class BrokenMonitor : Microsoft.Extensions.Options.IOptionsMonitor<List<WebhookConfig>>
+    private sealed class BrokenMonitor : IOptionsMonitor<List<WebhookConfig>>
     {
         public bool Broken { get; set; }
 
@@ -182,11 +266,39 @@ public class WebhookConfigSourceTests
         public IDisposable? OnChange(Action<List<WebhookConfig>, string?> listener) => null;
     }
 
+    private sealed class ReloadableConfigSource : IConfigurationSource
+    {
+        public ReloadableConfigProvider Provider { get; } = new();
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => Provider;
+    }
+
+    private sealed class ReloadableConfigProvider : ConfigurationProvider
+    {
+        public void SetData(Dictionary<string, string?> data)
+        {
+            Data = new Dictionary<string, string?>(data, StringComparer.OrdinalIgnoreCase);
+            OnReload();
+        }
+    }
+
+    private sealed class ListLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            lock (Entries) Entries.Add((logLevel, formatter(state, exception)));
+        }
+    }
+
     [Fact]
     public void InvalidConfigurationKeepsTheLastGoodOne()
     {
         var monitor = new BrokenMonitor();
-        var source = new WebhookConfigSource(monitor, NullLogger<WebhookConfigSource>.Instance);
+        using var source = new WebhookConfigSource(monitor, NullLogger<WebhookConfigSource>.Instance);
 
         Assert.Single(source.Current);
         monitor.Broken = true;
@@ -194,14 +306,256 @@ public class WebhookConfigSourceTests
     }
 
     [Fact]
+    public void InvalidHeadersAreStrippedOnLoadAndLoggedOnceWithoutLeakingValues()
+    {
+        var monitor = new StaticOptions<List<WebhookConfig>>(
+        [
+            new WebhookConfig
+            {
+                Name = "n8n",
+                Url = "http://n8n/hook",
+                Headers =
+                [
+                    new WebhookHeader { Name = "", Value = "empty-name-secret" },
+                    new WebhookHeader { Name = "Bad Name", Value = "bad-name-secret" },
+                    new WebhookHeader { Name = "Host", Value = "reserved-secret" },
+                    new WebhookHeader { Name = "X-Convy-Test", Value = "test-header-secret" },
+                    new WebhookHeader { Name = "X-Ctrl", Value = "ctrl-secret\r\ninjected" },
+                    new WebhookHeader { Name = "X-Long", Value = new string('s', WebhookHeader.MaxValueLength + 1) },
+                    new WebhookHeader { Name = "X-Empty", Value = "   " },
+                    new WebhookHeader { Name = "X-Api-Key", Value = "first-valid-secret" },
+                    new WebhookHeader { Name = "x-api-key", Value = "duplicate-secret" },
+                ],
+            },
+        ]);
+        var logger = new ListLogger<WebhookConfigSource>();
+        using var source = new WebhookConfigSource(monitor, logger);
+
+        var first = source.Current;
+        var second = source.Current;
+
+        var webhook = Assert.Single(first);
+        Assert.Equal("http://n8n/hook", webhook.Url);
+        var kept = Assert.Single(webhook.Headers!);
+        Assert.Equal("X-Api-Key", kept.Name);
+        Assert.Equal("first-valid-secret", kept.Value);
+        Assert.Same(first, second);
+
+        // 8 invalid/duplicate headers logged once at Error level, never leaking any secret value.
+        Assert.Equal(8, logger.Entries.Count);
+        Assert.All(logger.Entries, e => Assert.Equal(LogLevel.Error, e.Level));
+        foreach (var secret in new[] { "empty-name-secret", "bad-name-secret", "reserved-secret", "test-header-secret", "ctrl-secret", "first-valid-secret", "duplicate-secret" })
+        {
+            Assert.All(logger.Entries, e => Assert.DoesNotContain(secret, e.Message));
+        }
+    }
+
+    [Fact]
+    public void DuplicateHeaderNameKeepsFirstValidOccurrence()
+    {
+        var monitor = new StaticOptions<List<WebhookConfig>>(
+        [
+            new WebhookConfig
+            {
+                Name = "hook",
+                Url = "http://hook/",
+                Headers =
+                [
+                    new WebhookHeader { Name = "X-Token", Value = "bad\nvalue" },
+                    new WebhookHeader { Name = "x-token", Value = "good-value" },
+                    new WebhookHeader { Name = "X-TOKEN", Value = "second-good" },
+                ],
+            },
+        ]);
+        var logger = new ListLogger<WebhookConfigSource>();
+        using var source = new WebhookConfigSource(monitor, logger);
+
+        var kept = Assert.Single(Assert.Single(source.Current).Headers!);
+        Assert.Equal("x-token", kept.Name);
+        Assert.Equal("good-value", kept.Value);
+        Assert.Equal(2, logger.Entries.Count);
+    }
+
+    [Fact]
+    public void HotReloadValidatesAndLogsOncePerConfigVersion()
+    {
+        var configSource = new ReloadableConfigSource();
+        var current = new List<WebhookConfig> { new() { Name = "hook", Url = "http://hook/" } };
+        var config = new ConfigurationBuilder().Add(configSource).Build();
+        var logger = new ListLogger<WebhookConfigSource>();
+
+        using var source = new WebhookConfigSource(() => current, logger, config);
+
+        Assert.Empty(logger.Entries);
+        Assert.Single(source.Current);
+
+        // Hot-reload introduces an invalid header -> validated and logged immediately on reload.
+        current =
+        [
+            new WebhookConfig
+            {
+                Name = "hook",
+                Url = "http://hook/",
+                Headers =
+                [
+                    new WebhookHeader { Name = "Content-Length", Value = "123-secret" },
+                    new WebhookHeader { Name = "Authorization", Value = "Bearer valid-token" },
+                ],
+            },
+        ];
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "2" });
+
+        Assert.Single(logger.Entries);
+        Assert.DoesNotContain("123-secret", logger.Entries[0].Message);
+
+        // Repeated reads of Current do not spam logs.
+        var afterReload = source.Current;
+        _ = source.Current;
+        Assert.Single(logger.Entries);
+        Assert.Equal("Authorization", Assert.Single(Assert.Single(afterReload).Headers!).Name);
+
+        // Reload to valid clears deduplication; a subsequent bad reload logs again.
+        current = [new WebhookConfig { Name = "hook", Url = "http://hook/" }];
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "3" });
+        Assert.Single(logger.Entries);
+
+        current =
+        [
+            new WebhookConfig
+            {
+                Name = "hook",
+                Url = "http://hook/",
+                Headers = [new WebhookHeader { Name = "Content-Length", Value = "456-secret" }],
+            },
+        ];
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "4" });
+
+        Assert.Equal(2, logger.Entries.Count);
+        Assert.Null(Assert.Single(source.Current).Headers);
+    }
+
+    [Fact]
+    public void UnbindableReloadDoesNotThrowAndKeepsLastGoodConfig()
+    {
+        var configSource = new ReloadableConfigSource();
+        var broken = false;
+        var url = "http://good.example/hook";
+        var config = new ConfigurationBuilder().Add(configSource).Build();
+        var logger = new ListLogger<WebhookConfigSource>();
+
+        using var source = new WebhookConfigSource(
+            () => broken
+                ? throw new InvalidOperationException("Failed to convert configuration value 'header' to type 'WebhookParamPlace'.")
+                : [new WebhookConfig { Name = "hook", Url = url }],
+            logger,
+            config);
+
+        Assert.Equal("http://good.example/hook", Assert.Single(source.Current).Url);
+        Assert.Empty(logger.Entries);
+
+        // Reload throws during binding -> must not escape reload, logs once, keeps last good config.
+        broken = true;
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "broken" });
+
+        Assert.Single(logger.Entries);
+        Assert.Equal(LogLevel.Error, logger.Entries[0].Level);
+        Assert.Equal("http://good.example/hook", Assert.Single(source.Current).Url);
+        _ = source.Current;
+        Assert.Single(logger.Entries);
+
+        // Fixing the config on the next reload recovers cleanly.
+        broken = false;
+        url = "http://recovered.example/hook";
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "recovered" });
+
+        Assert.Equal("http://recovered.example/hook", Assert.Single(source.Current).Url);
+    }
+
+    [Fact]
+    public async Task StaleReadCannotOverwriteNewerReloadedConfig()
+    {
+        var configSource = new ReloadableConfigSource();
+        var config = new ConfigurationBuilder().Add(configSource).Build();
+        var logger = new ListLogger<WebhookConfigSource>();
+
+        var staleLoaderEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStaleLoader = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callNumber = 0;
+
+        using var source = new WebhookConfigSource(
+            () =>
+            {
+                var call = Interlocked.Increment(ref callNumber);
+                if (call == 1)
+                {
+                    return [new WebhookConfig { Name = "v0", Url = "http://v0.example/hook" }];
+                }
+
+                if (call == 2)
+                {
+                    // Simulate a slow read of version 1 that pauses while version 2 reloads and finishes first.
+                    staleLoaderEntered.SetResult();
+                    releaseStaleLoader.Task.GetAwaiter().GetResult();
+                    return [new WebhookConfig { Name = "v1-stale", Url = "http://v1-stale.example/hook" }];
+                }
+
+                return [new WebhookConfig { Name = "v2-fresh", Url = "http://v2-fresh.example/hook" }];
+            },
+            logger,
+            config);
+
+        Assert.Equal("http://v0.example/hook", Assert.Single(source.Current).Url);
+
+        // Start reload #1 on a background thread; its loader blocks after reading version 1.
+        var slowReload = Task.Run(() => configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "1" }));
+        await staleLoaderEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // While reload #1 is blocked in _loader(), reload #2 completes and applies version 2.
+        configSource.Provider.SetData(new Dictionary<string, string?> { ["v"] = "2" });
+        Assert.Equal("http://v2-fresh.example/hook", Assert.Single(source.Current).Url);
+
+        // Release reload #1; its stale v1 result must NOT overwrite v2.
+        releaseStaleLoader.SetResult();
+        await slowReload.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("http://v2-fresh.example/hook", Assert.Single(source.Current).Url);
+    }
+
+    [Fact]
     public void EnqueueNeverThrows()
     {
+        using var db = new TestDb();
+        var catalog = new WebhookCatalog(
+            new WebhookConfigSource(
+                new StaticOptions<List<WebhookConfig>>([new WebhookConfig { Url = "http://hook/", Events = ["job_status"] }]),
+                NullLogger<WebhookConfigSource>.Instance),
+            new EfWebhookStore(db, new FakeTime()),
+            NullLogger<WebhookCatalog>.Instance);
+
         var dispatcher = new WebhookEventDispatcher(
-            () => throw new InvalidOperationException("bad config"),
+            catalog,
+            new ThrowingOutboxStore(),
             new WebhookSender(new HttpClient(), NullLogger<WebhookSender>.Instance),
-            new WebhookDeliveryOptions(), TimeProvider.System, NullLogger<WebhookEventDispatcher>.Instance);
+            new StaticOptions<WebhookDeliveryOptions>(new WebhookDeliveryOptions()),
+            TimeProvider.System,
+            NullLogger<WebhookEventDispatcher>.Instance);
 
         dispatcher.Enqueue(new WebhookEvent(WebhookEvents.JobStatus, null, new Dictionary<string, object?>()));
+    }
+
+    private sealed class ThrowingOutboxStore : IWebhookOutboxStore
+    {
+        public Task EnqueueAsync(IReadOnlyList<NewWebhookOutboxItem> items, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("bad db");
+
+        public Task<int> RecoverInFlightAsync(CancellationToken cancellationToken) => Task.FromResult(0);
+        public Task<IReadOnlyList<string>> GetPendingWebhookIdsAsync(CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>([]);
+        public Task<OutboxClaimResult> TryClaimNextAsync(string webhookId, CancellationToken cancellationToken) => Task.FromResult(new OutboxClaimResult(null, null));
+        public Task MarkDeliveredAsync(int id, DateTimeOffset expiresAt, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task MarkRetryAsync(int id, long nextAttemptAtUnixSeconds, string? lastError, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task MarkFailedAsync(int id, string? lastError, DateTimeOffset expiresAt, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task MarkCancelledAsync(int id, string? reason, DateTimeOffset expiresAt, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<int> PurgeExpiredAsync(CancellationToken cancellationToken) => Task.FromResult(0);
     }
 }
 
@@ -374,5 +728,65 @@ public class SourceHealthMonitorTests
         var sourceError = Assert.Single(queue.Events);
         Assert.Equal("static", sourceError.Payload["source"]);
         Assert.Equal("auth_failed", sourceError.Payload["status"]);
+    }
+
+    [Fact]
+    public void RaisesSourceErrorOnChallengeTransitions()
+    {
+        var queue = new RecordingQueue();
+        var monitor = Media.Health(queue);
+
+        monitor.Report("ext:1", "ok", null);
+        monitor.Report("ext:1", "challenge", "Solve captcha");
+        monitor.Report("ext:1", "challenge", "Still blocked"); // no repeat
+        monitor.Report("ext:1", "ok", null);
+        monitor.Report("ext:1", "challenge", "Again");
+
+        Assert.Equal(["challenge", "challenge"], queue.Events.Select(e => (string)e.Payload["status"]!));
+        Assert.Equal("Solve captcha", queue.Events[0].Payload["message"]);
+    }
+
+    [Fact]
+    public async Task SearchReportsChallengeSources()
+    {
+        using var db = new TestDb();
+        var time = new FakeTime();
+        var queue = new RecordingQueue();
+        var failing = new FakeSource("ext:1")
+        {
+            Failure = new SourceException(SourceErrorKind.Challenge, "Bot check required.")
+            {
+                ChallengeUrl = new Uri("https://example.test/challenge/1"),
+                ChallengeId = "chk_1",
+            },
+        };
+        var health = Media.Health(queue);
+        var service = new SearchService(
+            Media.Catalog(Media.Categories("ext:1")),
+            new SourceRegistry([new StaticProvider(failing)], health, time, NullLogger<SourceRegistry>.Instance),
+            new EfSearchCache(db, time),
+            health,
+            new StaticOptions<SearchOptions>(new SearchOptions { SourceTimeoutSeconds = 1 }),
+            time,
+            NullLogger<SearchService>.Instance);
+
+        await service.StartAsync("music", ["q"], null, cancellationToken: CancellationToken.None);
+
+        var sourceError = Assert.Single(queue.Events);
+        Assert.Equal("challenge", sourceError.Payload["status"]);
+    }
+
+    [Fact]
+    public async Task RegistryReportsChallengeOnProviderFailure()
+    {
+        var queue = new RecordingQueue();
+        var provider = new StaticProvider { Failure = new SourceException(SourceErrorKind.Challenge, "Bot check required.") };
+        var registry = new SourceRegistry([provider], Media.Health(queue), new FakeTime(), NullLogger<SourceRegistry>.Instance);
+
+        await registry.GetSourcesAsync(CancellationToken.None);
+
+        var sourceError = Assert.Single(queue.Events);
+        Assert.Equal("static", sourceError.Payload["source"]);
+        Assert.Equal("challenge", sourceError.Payload["status"]);
     }
 }

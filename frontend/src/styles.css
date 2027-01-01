@@ -507,16 +507,19 @@ tr.release-row td {
   color: var(--muted);
 }
 
-.count.failed strong {
+.count.failed strong,
+.count.processing_failed strong {
   color: var(--bad);
 }
 
-.count.stalled strong {
+.count.stalled strong,
+.count.handed_off strong {
   color: var(--warn);
 }
 
 .count.downloading strong,
-.count.placing strong {
+.count.placing strong,
+.count.processing strong {
   color: var(--info);
 }
 

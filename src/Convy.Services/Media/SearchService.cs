@@ -13,6 +13,7 @@ public enum SourceSearchStatus
     Empty,
     Timeout,
     AuthFailed,
+    Challenge,
     Error,
 }
 
@@ -367,10 +368,21 @@ public sealed class SearchService
         }
         catch (SourceException ex)
         {
-            // A challenge (a captcha) needs a human like expired credentials do.
-            var status = ex.Kind is SourceErrorKind.AuthFailed or SourceErrorKind.Challenge ? SourceSearchStatus.AuthFailed : SourceSearchStatus.Error;
+            var status = ex.Kind switch
+            {
+                SourceErrorKind.AuthFailed => SourceSearchStatus.AuthFailed,
+                SourceErrorKind.Challenge => SourceSearchStatus.Challenge,
+                _ => SourceSearchStatus.Error,
+            };
             _logger.LogWarning("Source {Source} failed for '{Query}': {Message}", source.Id, request.Query, ex.Message);
-            return new QueryOutcome(source, queryIndex, results, status, ex.Message);
+            return new QueryOutcome(
+                source,
+                queryIndex,
+                results,
+                status,
+                ex.Message,
+                ex.ChallengeUrl?.AbsoluteUri,
+                ex.ChallengeId);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -381,8 +393,8 @@ public sealed class SearchService
 
     /// <summary>
     /// One status per source: <c>ok</c> when any variant found something; otherwise the most
-    /// telling failure (auth, error, timeout); <c>empty</c> only when every variant answered
-    /// without results.
+    /// telling failure (challenge, auth, error, timeout); <c>empty</c> only when every variant
+    /// answered without results.
     /// </summary>
     private static SourceSearchStatusDto Summarize(string sourceId, IReadOnlyList<QueryOutcome> outcomes)
     {
@@ -397,11 +409,17 @@ public sealed class SearchService
             return new SourceSearchStatusDto(sourceId, "ok", found, null);
         }
 
-        foreach (var status in new[] { SourceSearchStatus.AuthFailed, SourceSearchStatus.Error, SourceSearchStatus.Timeout })
+        foreach (var status in new[] { SourceSearchStatus.Challenge, SourceSearchStatus.AuthFailed, SourceSearchStatus.Error, SourceSearchStatus.Timeout })
         {
             if (outcomes.FirstOrDefault(o => o.Status == status) is { } failed)
             {
-                return new SourceSearchStatusDto(sourceId, ToName(status), 0, failed.Message);
+                return new SourceSearchStatusDto(
+                    sourceId,
+                    ToName(status),
+                    0,
+                    failed.Message,
+                    status == SourceSearchStatus.Challenge ? failed.ChallengeUrl : null,
+                    status == SourceSearchStatus.Challenge ? failed.ChallengeId : null);
             }
         }
 
@@ -414,6 +432,7 @@ public sealed class SearchService
         SourceSearchStatus.Empty => "empty",
         SourceSearchStatus.Timeout => "timeout",
         SourceSearchStatus.AuthFailed => "auth_failed",
+        SourceSearchStatus.Challenge => "challenge",
         _ => "error",
     };
 
@@ -483,7 +502,8 @@ public sealed class SearchService
         r.SizeBytes,
         r.FileCount,
         ToAvailabilityDto(r.Availability),
-        r.MatchedQueries);
+        r.MatchedQueries,
+        r.Properties is { Count: > 0 } ? r.Properties : null);
 
     private static AvailabilityDto? ToAvailabilityDto(Availability a) =>
         a.Seeders is null && a.Leechers is null && a.FreeUploadSlot is null && a.QueueLength is null && a.UploadSpeed is null
@@ -608,7 +628,13 @@ public sealed class SearchService
     }
 
     private sealed record QueryOutcome(
-        IContentSource Source, int QueryIndex, IReadOnlyList<ContentInfo> Results, SourceSearchStatus Status, string? Message);
+        IContentSource Source,
+        int QueryIndex,
+        IReadOnlyList<ContentInfo> Results,
+        SourceSearchStatus Status,
+        string? Message,
+        string? ChallengeUrl = null,
+        string? ChallengeId = null);
 
     /// <summary>A result being merged; the first (highest-priority) finding defines it.</summary>
     private sealed class Candidate
