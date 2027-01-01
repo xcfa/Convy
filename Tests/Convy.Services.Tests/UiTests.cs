@@ -83,6 +83,115 @@ public class LogBufferTests
         Assert.Equal(["m3", "m4", "m5"], buffer.Read(0, LogSeverity.Verbose, null, 100).Entries.Select(e => e.Message));
         Assert.Equal(["m5"], buffer.Read(4, LogSeverity.Verbose, null, 100).Entries.Select(e => e.Message));
     }
+
+    [Fact]
+    public async Task SubscriptionDeliversEntriesInOrderAndStopsAfterDisposal()
+    {
+        var buffer = new LogBuffer();
+        buffer.Add(At, LogSeverity.Information, "A", "before", null);
+
+        var subscription = buffer.Subscribe();
+        Assert.Equal(1, buffer.SubscriberCount);
+
+        buffer.Add(At, LogSeverity.Information, "A", "first", null);
+        buffer.Add(At, LogSeverity.Warning, "B", "second", null);
+
+        var e1 = await subscription.Reader.ReadAsync(CancellationToken.None);
+        var e2 = await subscription.Reader.ReadAsync(CancellationToken.None);
+        Assert.Equal(["first", "second"], [e1.Message, e2.Message]);
+        Assert.Equal([2L, 3L], [e1.Sequence, e2.Sequence]);
+
+        subscription.Dispose();
+        Assert.Equal(0, buffer.SubscriberCount);
+
+        buffer.Add(At, LogSeverity.Information, "A", "after-dispose", null);
+        Assert.False(await subscription.Reader.WaitToReadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public void SubscriptionDropsOldestWithoutBlockingWhenCapacityOverflows()
+    {
+        var buffer = new LogBuffer();
+        using var subscription = buffer.Subscribe(capacity: 3);
+
+        for (var i = 1; i <= 6; i++)
+        {
+            buffer.Add(At, LogSeverity.Information, null, $"m{i}", null);
+        }
+
+        var received = new List<string>();
+        while (subscription.Reader.TryRead(out var entry))
+        {
+            received.Add(entry.Message);
+        }
+
+        Assert.Equal(["m4", "m5", "m6"], received);
+    }
+}
+
+public sealed class UiStatusNotifierTests
+{
+    private static readonly DateTimeOffset At = new(2026, 10, 8, 12, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task CoalescesRapidNotificationsAndCleansUpOnDisposal()
+    {
+        var notifier = new UiStatusNotifier();
+        var sub1 = notifier.Subscribe();
+        var sub2 = notifier.Subscribe();
+        Assert.Equal(2, notifier.SubscriberCount);
+
+        for (var i = 0; i < 20; i++)
+        {
+            notifier.Notify();
+        }
+
+        Assert.True(sub1.Reader.TryRead(out _));
+        Assert.False(sub1.Reader.TryRead(out _));
+
+        Assert.True(sub2.Reader.TryRead(out _));
+        Assert.False(sub2.Reader.TryRead(out _));
+
+        sub1.Dispose();
+        Assert.Equal(1, notifier.SubscriberCount);
+        Assert.False(await sub1.Reader.WaitToReadAsync(CancellationToken.None));
+
+        notifier.Notify();
+        Assert.True(sub2.Reader.TryRead(out _));
+
+        sub2.Dispose();
+        Assert.Equal(0, notifier.SubscriberCount);
+    }
+
+    [Fact]
+    public async Task StateMutatorsSignalTheStatusNotifier()
+    {
+        var notifier = new UiStatusNotifier();
+        using var subscription = notifier.Subscribe();
+
+        var tracker = new SyncStatusTracker(notifier);
+        tracker.CycleStarted(At);
+        Assert.True(subscription.Reader.TryRead(out _));
+
+        tracker.DownloaderSynced(new DownloaderSyncResult(DownloadProviders.QBittorrent, At, true, 1, 1, null));
+        Assert.True(subscription.Reader.TryRead(out _));
+
+        tracker.CycleFinished(At.AddSeconds(1), null);
+        Assert.True(subscription.Reader.TryRead(out _));
+
+        var storage = new StorageLayoutStatus(notifier);
+        storage.Set([], [], At);
+        Assert.True(subscription.Reader.TryRead(out _));
+
+        var registry = new SourceRegistry(
+            [new StaticProvider(new FakeSource("prowlarr:1", "Rutracker"))],
+            Media.Health(),
+            new FakeTime(),
+            NullLogger<SourceRegistry>.Instance,
+            notifier);
+        await registry.RefreshAsync(CancellationToken.None);
+        Assert.True(subscription.Reader.TryRead(out _));
+    }
 }
 
 public class UiOptionsTests

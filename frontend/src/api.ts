@@ -1,360 +1,146 @@
-// Client for Convy's UI API (/api/ui). Every request carries the X-Convy-UI header; the
-// server refuses state-changing requests without it, which keeps other sites from posting.
+// Client for Convy's UI API (/api/ui). DTO shapes are derived from the OpenAPI-generated
+// `src/api.generated.ts` (`npm run generate:api`); every request carries the X-Convy-UI header
+// so other sites cannot trigger state-changing actions.
 
-export type Level = "Verbose" | "Debug" | "Information" | "Warning" | "Error" | "Fatal";
+import type { components } from "./api.generated";
 
-export interface UiUser {
-  name: string | null;
-  groups: string[];
+type Schemas = components["schemas"];
+
+export type Level = Schemas["LogSeverity"];
+
+export type UiUser = Omit<Schemas["UiUser"], "auth"> & {
   auth: "oidc" | "none";
-}
+};
 
-export interface Source {
-  id: string;
-  name: string;
-  protocol: string;
-  status: "ok" | "error" | "disabled" | string;
-  message: string | null;
-}
+export type Source = Schemas["SourceDto"];
 
-export interface DownloaderStatus {
-  provider: string;
-  protocol: string;
-  last_sync_at: string | null;
-  ok: boolean | null;
-  items: number | null;
-  processed: number | null;
-  error: string | null;
-}
+export type DownloaderStatus = Schemas["UiDownloaderStatus"];
 
-export interface UiStatus {
-  version: string;
-  started_at: string;
-  now: string;
-  sync: {
-    auto_sync: boolean;
-    interval_seconds: number;
-    running: boolean;
-    last_started_at: string | null;
-    last_finished_at: string | null;
-    last_error: string | null;
-  };
-  downloaders: DownloaderStatus[];
-  /** null until the sources are first listed after a start. */
-  sources: Source[] | null;
-  storage: { checked_at: string | null; problems: string[]; unchecked: string[] };
-  jobs: Record<string, number>;
-  mcp_enabled: boolean;
-}
+export type UiStatus = Schemas["UiStatus"];
 
-export interface Job {
-  job_id: string;
-  status: string;
-  title: string;
-  category: string;
-  provider: string;
-  progress: number | null;
-  downloaded_bytes: number | null;
-  size_bytes: number | null;
-  speed_bytes_per_sec: number | null;
-  path: string | null;
-  rule: string | null;
-  /** Set when the files are handed off for processing: what to do with them. */
-  instruction: string | null;
-  /** Where handed-off files belong once processed. */
-  destination: string | null;
-  error: string | null;
-  created_at: string;
+export type JobRelease = Schemas["JobReleaseDto"];
+
+export type Job = Omit<Schemas["JobDto"], "releases"> & {
   /** Present only for a job with several releases. */
   releases?: JobRelease[];
-}
+};
 
-export interface JobRelease {
-  title: string;
-  status: string;
-  provider: string;
-  progress: number | null;
-  size_bytes: number | null;
-  path: string | null;
-  rule: string | null;
-  instruction: string | null;
-  destination: string | null;
-  error: string | null;
-}
-
-export interface LogEntry {
-  seq: number;
-  time: string;
-  level: Level;
-  category: string | null;
-  message: string;
-  exception: string | null;
+export type LogEntry = Omit<Schemas["LogEntry"], "job_id" | "properties"> & {
   /** The job the entry is about, when known. */
   job_id: string | null;
   /** Structured properties of the entry (message template and scopes). */
   properties: Record<string, unknown> | null;
-}
+};
 
-export interface LogPage {
+export type LogPage = Omit<Schemas["LogPage"], "entries"> & {
   entries: LogEntry[];
-  last_seq: number;
-}
+};
 
 export type ColumnKind = "text" | "number" | "bool" | "time" | "unix_time" | "blob";
 
-export interface DataColumn {
-  name: string;
+export type DataColumn = Omit<Schemas["DataColumnInfo"], "kind"> & {
   kind: ColumnKind;
-}
+};
 
-export interface DataTable {
-  name: string;
+export type DataTable = Omit<Schemas["DataTableInfo"], "columns"> & {
   columns: DataColumn[];
-  rows: number;
-}
+};
 
-export interface DataPage {
-  table: string;
+export type DataPage = Omit<Schemas["DataPage"], "columns"> & {
   columns: DataColumn[];
-  rows: unknown[][];
-  total: number;
-  offset: number;
-  limit: number;
-}
+};
 
 export type WebhookEvent = "linked" | "job_status" | "source_error";
 
-export interface WebhookParam {
+export type WebhookParam = Omit<Schemas["WebhookParamDto"], "place"> & {
   place: "query" | "body";
-  name: string;
-  value: string;
-}
+};
 
 /** A header sent with every request. The server never sends the value back: it is a secret. */
-export interface WebhookHeader {
-  name: string;
-  /** null or empty when saving: keep the value the webhook already has. */
-  value: string | null;
-}
+export type WebhookHeader = Schemas["WebhookHeaderDto"];
 
-export interface Webhook {
-  /** Set for webhooks created in the UI; null for those from configuration.yml. */
-  id: number | null;
-  /** Position among the webhooks from configuration.yml; null for those from the UI. */
-  file_index: number | null;
+export type Webhook = Omit<Schemas["WebhookDto"], "source" | "events" | "params"> & {
   source: "ui" | "file";
-  name: string | null;
-  url: string;
   events: WebhookEvent[];
-  names: string[];
   params: WebhookParam[];
-  headers: WebhookHeader[];
-  enabled: boolean;
-}
+};
 
-export interface WebhookList {
+export type WebhookList = Omit<Schemas["WebhookListResponse"], "webhooks" | "events" | "fields"> & {
   webhooks: Webhook[];
   events: WebhookEvent[];
   fields: Record<WebhookEvent, string[]>;
-  rules: string[];
-}
+};
 
-export interface WebhookInput {
-  name: string | null;
+export type WebhookInput = Omit<
+  Required<Schemas["WebhookInput"]>,
+  "url" | "events" | "names" | "params" | "headers"
+> & {
   url: string;
   events: WebhookEvent[];
   names: string[];
   params: WebhookParam[];
   headers: WebhookHeader[];
-  enabled: boolean;
-}
+};
 
 /** The webhook a form was opened from, whose hidden header values a test uses. */
-export interface WebhookRef {
-  id: number | null;
-  file_index: number | null;
-}
+export type WebhookRef = Pick<Webhook, "id" | "file_index">;
 
-export interface WebhookTestResult {
-  ok: boolean;
-  status_code: number | null;
-  duration_ms: number;
-  url: string;
-  request_body: string;
-  response_body: string | null;
-  error: string | null;
-}
+export type WebhookTestResult = Schemas["WebhookTestResult"];
 
-export interface Rule {
-  name: string | null;
-  condition: string;
-  path: string;
-  /** Jobs this rule matches are handed off for processing with this instruction. */
-  instruction: string | null;
-  properties: string[];
-  /** Empty condition: the rule matches every item. */
-  matches_everything: boolean;
-  /** An earlier rule matches everything, so this one is never used. */
-  unreachable: boolean;
-}
+export type Rule = Schemas["RuleDto"];
 
-export interface RulesView {
-  path: string;
-  exists: boolean;
-  text: string | null;
-  version: number;
-  rules: Rule[];
-  error: string | null;
-  error_at: string | null;
-}
+export type RulesView = Schemas["RulesView"];
 
-export interface AboutPath {
-  name: string;
-  path: string | null;
-  exists: boolean | null;
-}
+export type AboutPath = Schemas["ConfigurationSourceInfo"];
 
-export interface AboutSetting {
-  key: string;
-  value: string | null;
-  source: string;
-  hidden: boolean;
-}
+export type AboutSetting = Schemas["SettingDto"];
 
-export interface AboutSourceCategory {
-  id: string;
-  position: number;
-  listed: boolean;
-}
+export type AboutSourceCategory = Schemas["AboutSourceCategory"];
 
-export interface AboutSearchSource {
-  id: string;
-  name: string;
-  protocol: string;
-  status: string;
-  message: string | null;
-  timeout_sec: number;
-  downloader: string | null;
-  categories: AboutSourceCategory[];
-}
+export type AboutSearchSource = Schemas["AboutSearchSource"];
 
-export interface AboutProxy {
-  http: string | null;
-  https: string | null;
-  no_proxy: string | null;
-  /** NO_PROXY entries .NET ignores (*.domain, *, CIDR ranges). */
-  no_proxy_ignored: string[];
-}
+export type AboutProxy = Schemas["AboutProxy"];
 
-export interface AboutInfo {
-  version: string;
-  informational_version: string;
-  commit: string | null;
-  runtime: string;
-  os: string;
-  architecture: string;
-  environment: string;
-  content_root: string;
-  started_at: string;
-  now: string;
+export type AboutInfo = Omit<Schemas["AboutInfo"], "ui_auth"> & {
   ui_auth: "oidc" | "none" | "off";
-  mcp_enabled: boolean;
-  downloaders: string[];
-  proxy: AboutProxy;
-  paths: AboutPath[];
-  /** null until the sources are first listed after a start. */
-  search_sources: AboutSearchSource[] | null;
-  search_warnings: string[];
-  configuration_sources: AboutPath[];
-  settings: AboutSetting[];
-}
+};
 
-export interface SourceSetting {
-  key: string;
-  label: string;
+export type SourceSetting = Omit<Schemas["SourceSettingDto"], "kind"> & {
   kind: "text" | "secret" | "flag" | "number" | "choice" | "cookies" | "url";
-  description: string | null;
-  options: string[];
-  default: string | null;
-  /** Never sent for a secret or cookies; `set` tells whether one is saved. */
-  value: string | null;
-  set: boolean;
-}
+};
 
-export interface ListedSource {
-  id: string;
-  name: string;
-  kind: string;
-  enabled: boolean;
-  status: string;
-  message: string | null;
-}
+export type ListedSource = Schemas["ListedSourceDto"];
 
-export interface SourceUnit {
-  id: string;
-  name: string;
+export type SourceUnit = Omit<Schemas["UnitDto"], "kind" | "settings" | "login"> & {
   /** gallery (a site), torrent, soulseek, files, or provider (its sources in `sources`). */
   kind: "gallery" | "torrent" | "soulseek" | "files" | "provider";
-  enabled: boolean;
-  status: string;
-  message: string | null;
-  proxy: string | null;
-  timeout_sec: number;
-  domains: string[];
-  nsfw: boolean;
   settings: SourceSetting[];
-  login: { description: string | null; fields: SourceSetting[] } | null;
-  sources: ListedSource[] | null;
-}
+  login: (Omit<NonNullable<Schemas["UnitDto"]["login"]>, "fields"> & { fields: SourceSetting[] }) | null;
+};
 
-export interface InstalledExtension {
-  package: string;
-  version: string;
-  file: string;
-  api: string;
-  convy_api: string | null;
+export type InstalledExtension = Omit<Schemas["InstalledExtensionDto"], "units"> & {
   units: SourceUnit[];
-}
+};
 
-export interface SourcesView {
-  path: string;
+export type SourcesView = Omit<Schemas["SourcesView"], "extensions" | "indexes"> & {
   extensions: InstalledExtension[];
-  problems: { file: string; message: string }[];
-  indexes: { url: string; source: "file" | "ui"; auth: "none" | "basic" | "bearer" }[];
-}
+  indexes: (Omit<Schemas["IndexDto"], "source" | "auth"> & {
+    source: "file" | "ui";
+    auth: "none" | "basic" | "bearer";
+  })[];
+};
 
-export interface AvailableExtension {
-  index: string;
-  package: string;
-  name: string;
-  version: string;
-  nsfw: boolean;
-  languages: string[];
-  sources: { id: string; name: string }[];
-  incompatible: string | null;
-  installed: string | null;
-  update: boolean;
-}
+export type AvailableExtension = Schemas["AvailableExtensionDto"];
 
-export interface AvailableView {
-  extensions: AvailableExtension[];
-  errors: { index: string; message: string }[];
-}
+export type AvailableView = Schemas["AvailableView"];
 
-export interface SourceSettingsInput {
-  enabled?: boolean;
-  proxy?: string;
-  timeout_sec?: number;
-  /** Only what changed; "" clears a value. */
-  values?: Record<string, string>;
-}
+export type SourceSettingsInput = {
+  [K in keyof Schemas["SourceSettingsInput"]]?: Exclude<Schemas["SourceSettingsInput"][K], null>;
+};
 
-export interface IndexInput {
-  url: string;
-  username?: string;
-  password?: string;
-  token?: string;
-}
+export type IndexInput = { url: string } & {
+  [K in Exclude<keyof Schemas["IndexInput"], "url">]?: Exclude<Schemas["IndexInput"][K], null>;
+};
 
 export class ApiError extends Error {
   readonly status: number;
@@ -414,11 +200,14 @@ function query(params: Record<string, string | number | boolean | null | undefin
 export const api = {
   me: () => request<UiUser>("/api/ui/me"),
   status: () => request<UiStatus>("/api/ui/status"),
+  statusStreamUrl: () => "/api/ui/status/stream",
   logs: (after: number, level: Level, q: string, job: string, limit = 500) =>
     request<LogPage>(`/api/ui/logs${query({ after, level, q, job, limit })}`),
+  logsStreamUrl: (after: number, level: Level, q: string, job: string, limit = 500) =>
+    `/api/ui/logs/stream${query({ after, level, q, job, limit })}`,
   jobs: (status: string, limit = 200) => request<{ jobs: Job[] }>(`/api/ui/jobs${query({ status, limit })}`),
   cancelJob: (jobId: string) =>
-    request<{ job_id: string; status: string; note: string }>(`/api/ui/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    request<Schemas["CancelJobResponse"]>(`/api/ui/jobs/${encodeURIComponent(jobId)}/cancel`, {
       method: "POST",
     }),
   sync: () => request<void>("/api/ui/sync", { method: "POST" }),
