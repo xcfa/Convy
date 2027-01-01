@@ -479,9 +479,9 @@ public sealed class UiStatusServiceTests : IDisposable
             [new StaticProvider(new FakeSource("prowlarr:1", "Rutracker"))], Media.Health(), _time, NullLogger<SourceRegistry>.Instance);
         await registry.RefreshAsync(CancellationToken.None);
         var fakeFs = new FakeFileSystem();
-        var jobs = new JobService(
+        var jobs = TestFactories.CreateJobService(
             new DownloaderResolver([qbittorrent]), new FakeRules(), store, new JobTransitions(store, new RecordingJobEvents()),
-            fakeFs, fakeFs, new StaticOptions<JobOptions>(new JobOptions()), _time, NullLogger<JobService>.Instance);
+            fakeFs, fakeFs, new StaticOptions<JobOptions>(new JobOptions()), _time);
 
         var service = new UiStatusService(
             new FakeSyncControl(),
