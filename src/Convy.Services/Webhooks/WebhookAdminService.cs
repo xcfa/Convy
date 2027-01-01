@@ -190,19 +190,24 @@ public sealed class WebhookAdminService
 
     /// <summary>
     /// Checks a webhook from the UI and turns it into a configuration; throws with every problem
-    /// found. A header without a value takes the value <paramref name="existing"/> has for it.
+    /// found. A header without a value takes the value <paramref name="existing"/> has for it
+    /// only when the submitted URL matches <paramref name="existing"/>'s normalized URL.
     /// </summary>
     public static WebhookConfig Validate(WebhookInput input, WebhookConfig? existing = null)
     {
         var problems = new List<string>();
 
         var url = input.Url?.Trim();
+        Uri? uri = null;
         if (string.IsNullOrEmpty(url)
-            || !Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            || !Uri.TryCreate(url, UriKind.Absolute, out uri)
             || uri.Scheme is not ("http" or "https"))
         {
+            uri = null;
             problems.Add("url must be an absolute http(s) address.");
         }
+
+        var canReuseSecrets = uri is not null && UrlsMatch(uri, existing?.Url);
 
         var name = string.IsNullOrWhiteSpace(input.Name) ? null : input.Name.Trim();
         if (name?.Length > 256)
@@ -253,9 +258,23 @@ public sealed class WebhookAdminService
                 continue;
             }
 
-            var value = string.IsNullOrEmpty(header.Value)
-                ? existing?.Headers?.FirstOrDefault(h => string.Equals(h.Name, headerName, StringComparison.OrdinalIgnoreCase))?.Value
-                : header.Value.Trim();
+            string? value;
+            if (string.IsNullOrEmpty(header.Value))
+            {
+                var saved = existing?.Headers?.FirstOrDefault(h => string.Equals(h.Name, headerName, StringComparison.OrdinalIgnoreCase))?.Value;
+                if (!canReuseSecrets && !string.IsNullOrEmpty(saved))
+                {
+                    problems.Add($"Header {headerName} must be re-entered when changing the webhook URL.");
+                    continue;
+                }
+
+                value = canReuseSecrets ? saved : null;
+            }
+            else
+            {
+                value = header.Value.Trim();
+            }
+
             if (string.IsNullOrEmpty(value))
             {
                 problems.Add($"Header {headerName} needs a value.");
@@ -285,6 +304,24 @@ public sealed class WebhookAdminService
             Params = parameters.Count > 0 ? parameters : null,
             Headers = headers.Count > 0 ? headers : null,
         };
+    }
+
+    private static bool UrlsMatch(Uri submitted, string? existingUrl)
+    {
+        var trimmed = existingUrl?.Trim();
+        if (string.IsNullOrEmpty(trimmed)
+            || !Uri.TryCreate(trimmed, UriKind.Absolute, out var existing)
+            || existing.Scheme is not ("http" or "https"))
+        {
+            return false;
+        }
+
+        return string.Equals(submitted.Scheme, existing.Scheme, StringComparison.OrdinalIgnoreCase)
+               && string.Equals(submitted.IdnHost, existing.IdnHost, StringComparison.OrdinalIgnoreCase)
+               && submitted.Port == existing.Port
+               && string.Equals(submitted.UserInfo, existing.UserInfo, StringComparison.Ordinal)
+               && string.Equals(submitted.AbsolutePath, existing.AbsolutePath, StringComparison.Ordinal)
+               && string.Equals(submitted.Query, existing.Query, StringComparison.Ordinal);
     }
 
     private static WebhookDto ToDto(int? id, int? fileIndex, string source, WebhookConfig config, bool enabled) => new(

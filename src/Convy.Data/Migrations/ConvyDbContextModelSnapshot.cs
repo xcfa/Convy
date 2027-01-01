@@ -68,6 +68,10 @@ namespace Convy.Data.Migrations
 
                     b.HasKey("Provider", "InfoHash", "FilePath", "TargetPath");
 
+                    b.HasIndex("LinkedDate");
+
+                    b.HasIndex("InfoHash", "LinkedDate");
+
                     b.ToTable("FileEntries");
                 });
 

@@ -104,14 +104,14 @@ public sealed class WebhookJobEvents : IJobEvents
 public interface ISourceHealth
 {
     /// <param name="sourceId">Source id.</param>
-    /// <param name="status">Search status (<c>ok</c>, <c>empty</c>, <c>timeout</c>, <c>auth_failed</c>, <c>error</c>).</param>
+    /// <param name="status">Search status (<c>ok</c>, <c>empty</c>, <c>timeout</c>, <c>auth_failed</c>, <c>challenge</c>, <c>error</c>).</param>
     /// <param name="message">Reason of a failure.</param>
     void Report(string sourceId, string status, string? message);
 }
 
 /// <summary>
 /// Remembers the last status of every source and raises <c>source_error</c> when a source
-/// turns <c>auth_failed</c> or <c>error</c> (not again while it stays so). A timeout says
+/// turns <c>auth_failed</c>, <c>challenge</c>, or <c>error</c> (not again while it stays so). A timeout says
 /// nothing about health and is ignored. Kept in memory: after a restart the first failure
 /// is reported again.
 /// </summary>
@@ -137,7 +137,7 @@ public sealed class SourceHealthMonitor : ISourceHealth
         var previous = _last.GetValueOrDefault(sourceId);
         _last[sourceId] = status;
 
-        if (status is "auth_failed" or "error" && previous != status)
+        if (status is "auth_failed" or "challenge" or "error" && previous != status)
         {
             _logger.LogWarning("Source {Source} is now {Status}: {Message}", sourceId, status, message);
             _queue.Enqueue(new WebhookEvent(WebhookEvents.SourceError, null, new Dictionary<string, object?>

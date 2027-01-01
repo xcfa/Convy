@@ -702,4 +702,64 @@ public class SourceHealthMonitorTests
         Assert.Equal("static", sourceError.Payload["source"]);
         Assert.Equal("auth_failed", sourceError.Payload["status"]);
     }
+
+    [Fact]
+    public void RaisesSourceErrorOnChallengeTransitions()
+    {
+        var queue = new RecordingQueue();
+        var monitor = Media.Health(queue);
+
+        monitor.Report("ext:1", "ok", null);
+        monitor.Report("ext:1", "challenge", "Solve captcha");
+        monitor.Report("ext:1", "challenge", "Still blocked"); // no repeat
+        monitor.Report("ext:1", "ok", null);
+        monitor.Report("ext:1", "challenge", "Again");
+
+        Assert.Equal(["challenge", "challenge"], queue.Events.Select(e => (string)e.Payload["status"]!));
+        Assert.Equal("Solve captcha", queue.Events[0].Payload["message"]);
+    }
+
+    [Fact]
+    public async Task SearchReportsChallengeSources()
+    {
+        using var db = new TestDb();
+        var time = new FakeTime();
+        var queue = new RecordingQueue();
+        var failing = new FakeSource("ext:1")
+        {
+            Failure = new SourceException(SourceErrorKind.Challenge, "Bot check required.")
+            {
+                ChallengeUrl = new Uri("https://example.test/challenge/1"),
+                ChallengeId = "chk_1",
+            },
+        };
+        var health = Media.Health(queue);
+        var service = new SearchService(
+            Media.Catalog(Media.Categories("ext:1")),
+            new SourceRegistry([new StaticProvider(failing)], health, time, NullLogger<SourceRegistry>.Instance),
+            new EfSearchCache(db, time),
+            health,
+            new StaticOptions<SearchOptions>(new SearchOptions { SourceTimeoutSeconds = 1 }),
+            time,
+            NullLogger<SearchService>.Instance);
+
+        await service.StartAsync("music", ["q"], null, cancellationToken: CancellationToken.None);
+
+        var sourceError = Assert.Single(queue.Events);
+        Assert.Equal("challenge", sourceError.Payload["status"]);
+    }
+
+    [Fact]
+    public async Task RegistryReportsChallengeOnProviderFailure()
+    {
+        var queue = new RecordingQueue();
+        var provider = new StaticProvider { Failure = new SourceException(SourceErrorKind.Challenge, "Bot check required.") };
+        var registry = new SourceRegistry([provider], Media.Health(queue), new FakeTime(), NullLogger<SourceRegistry>.Instance);
+
+        await registry.GetSourcesAsync(CancellationToken.None);
+
+        var sourceError = Assert.Single(queue.Events);
+        Assert.Equal("static", sourceError.Payload["source"]);
+        Assert.Equal("challenge", sourceError.Payload["status"]);
+    }
 }

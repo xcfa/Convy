@@ -198,7 +198,7 @@ as before):
 | --- | --- | --- |
 | `linked` | once per sync cycle, if something was placed or failed | `{ "event": "linked", "linked": [...], "errors": [...] }` (below); items of agent jobs also carry `job_id` and `provider` |
 | `job_status` | on every job status change, one POST each (one per job, however many releases it has) | see below |
-| `source_error` | a source turns `auth_failed` or `error` | `{ "event", "source", "status", "message" }` |
+| `source_error` | a source turns `auth_failed`, `challenge`, or `error` | `{ "event", "source", "status", "message" }` |
 
 All webhook events (`linked`, `job_status`, `source_error`) are persisted into the SQLite
 `WebhookOutbox` table before delivery, so events survive restarts and `linked` never blocks
@@ -455,7 +455,8 @@ that matches nothing, …) comes back as a tool error with the reason.
 3. Results are merged — torrents by info hash across sources and variants, keeping every
    source and matched variant — and sorted by source priority, then by seeders. A step
    returns at most `search.max_results` results ("shown N of M").
-4. Each source reports `ok`, `empty`, `timeout`, `auth_failed` or `error`. A Prowlarr indexer
+4. Each source reports `ok`, `empty`, `timeout`, `auth_failed`, `challenge` or `error` (`challenge`
+   includes `challenge_url` and `challenge_id` when available). A Prowlarr indexer
    that answers with nothing but is failing (it shows up in Prowlarr's indexer status) is
    reported as `error`, not `empty`. A category's `options` pass a source what its package
    documents (Prowlarr's Newznab `categories`, slskd's file `extensions`, …), by the id of the

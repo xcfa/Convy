@@ -15,5 +15,12 @@ namespace Convy.Infrastructure.Helpers
         /// (e.g. cross-filesystem link).
         /// </summary>
         void Link(string source, string destination);
+
+        /// <summary>
+        /// Whether <paramref name="source"/> and <paramref name="destination"/> resolve to the
+        /// same underlying file (same device/inode on Unix, same volume/file index on Windows,
+        /// or same byte length when OS file-identity lookup is unavailable).
+        /// </summary>
+        bool IsSameFile(string source, string destination);
     }
 }
