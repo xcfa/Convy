@@ -36,6 +36,7 @@ public sealed class JobServiceTests : IDisposable
             _store,
             new JobTransitions(_store, _events),
             _fs,
+            _fs,
             new StaticOptions<JobOptions>(_options),
             _time,
             NullLogger<JobService>.Instance);
@@ -134,7 +135,7 @@ public sealed class JobServiceTests : IDisposable
         Assert.Equal(JobStatus.Cancelled, _events.Changes[^1].Job.Status);
         Assert.Equal(JobStatus.Queued, _events.Changes[^1].PreviousStatus);
 
-        var again = await Assert.ThrowsAsync<ConvyRequestException>(
+        var again = await Assert.ThrowsAsync<JobStateConflictException>(
             () => _service.CancelAsync(started.Job.JobId, CancellationToken.None));
         Assert.Contains("already cancelled", again.Message);
     }
@@ -178,7 +179,7 @@ public sealed class JobServiceTests : IDisposable
     [InlineData("42", "not a job id")]
     public async Task CancelUnknownJobExplainsWhy(string jobId, string reason)
     {
-        var ex = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.CancelAsync(jobId, CancellationToken.None));
+        var ex = await Assert.ThrowsAnyAsync<ConvyRequestException>(() => _service.CancelAsync(jobId, CancellationToken.None));
         Assert.Contains(reason, ex.Message);
     }
 
@@ -355,6 +356,7 @@ public sealed class JobServiceTests : IDisposable
             _store,
             new JobTransitions(_store, _events),
             _fs,
+            _fs,
             new StaticOptions<JobOptions>(_options),
             _time,
             NullLogger<JobService>.Instance);
@@ -394,6 +396,7 @@ public sealed class JobServiceTests : IDisposable
             _rules,
             _store,
             new JobTransitions(_store, _events),
+            _fs,
             _fs,
             new StaticOptions<JobOptions>(_options),
             _time,
@@ -441,6 +444,235 @@ public sealed class JobServiceTests : IDisposable
         Assert.Equal("en", reloaded.Metadata!["language"]);
         Assert.Equal("4.8", reloaded.Metadata["rating"]);
         Assert.Equal("Team Alpha", reloaded.Metadata["scanGroup"]);
+    }
+
+    [Fact]
+    public async Task ClaimTransitionsHandedOffToProcessingAndRejectsSecondClaim()
+    {
+        var job = await SeedPostProcessingJobAsync(JobStatus.HandedOff, destination: "/data/media/music");
+
+        var claimed = await _service.ClaimProcessingAsync(job.JobId, force: false, CancellationToken.None);
+        Assert.Equal(JobStatus.Processing, claimed.Status);
+        Assert.Equal(JobStatus.Processing, _events.Changes[^1].Job.Status);
+        Assert.Equal(JobStatus.HandedOff, _events.Changes[^1].PreviousStatus);
+
+        await Assert.ThrowsAsync<JobStateConflictException>(() =>
+            _service.ClaimProcessingAsync(job.JobId, force: false, CancellationToken.None));
+
+        var forced = await _service.ClaimProcessingAsync(job.JobId, force: true, CancellationToken.None);
+        Assert.Equal(JobStatus.Processing, forced.Status);
+    }
+
+    [Fact]
+    public async Task ClaimAllowsReclaimingProcessingFailedJob()
+    {
+        var job = await SeedPostProcessingJobAsync(JobStatus.ProcessingFailed, destination: "/data/media/music", error: "beets crashed");
+
+        var claimed = await _service.ClaimProcessingAsync(job.JobId, force: false, CancellationToken.None);
+        Assert.Equal(JobStatus.Processing, claimed.Status);
+        Assert.Null(claimed.Error);
+    }
+
+    [Fact]
+    public async Task ConcurrentClaimAllowsOnlyOneWinner()
+    {
+        var job = await SeedPostProcessingJobAsync(JobStatus.HandedOff, destination: "/data/media/music");
+
+        var tasks = Enumerable.Range(0, 4)
+            .Select(_ => Task.Run(async () =>
+            {
+                try
+                {
+                    await _service.ClaimProcessingAsync(job.JobId, force: false, CancellationToken.None);
+                    return true;
+                }
+                catch (JobStateConflictException)
+                {
+                    return false;
+                }
+            }))
+            .ToArray();
+
+        var results = await Task.WhenAll(tasks);
+        Assert.Equal(1, results.Count(r => r));
+        Assert.Equal(3, results.Count(r => !r));
+    }
+
+    [Fact]
+    public async Task CompleteDefaultsCleanupBasedOnDestinationOrPathAndAllowsPathOverride()
+    {
+        _options.ProcessingPath = "/data/processing";
+
+        // With destination set: cleanup defaults to true, TargetPath becomes Destination.
+        var withDest = await SeedPostProcessingJobAsync(JobStatus.Processing, destination: "/data/media/music/Album");
+        _fs.Directories.Add($"/data/processing/{withDest.JobId}");
+        var res1 = await _service.CompleteProcessingAsync(withDest.JobId, cleanup: null, path: null, CancellationToken.None);
+        Assert.Equal(JobStatus.Completed, res1.Job.Status);
+        Assert.Equal("/data/media/music/Album", res1.Job.TargetPath);
+        Assert.True(res1.CleanedUp);
+        Assert.Contains($"/data/processing/{withDest.JobId}", _fs.DeletedDirectories);
+
+        // Without destination and without path: cleanup defaults to false.
+        var withoutDest = await SeedPostProcessingJobAsync(JobStatus.HandedOff, destination: null);
+        _fs.Directories.Add($"/data/processing/{withoutDest.JobId}");
+        var res2 = await _service.CompleteProcessingAsync(withoutDest.JobId, cleanup: null, path: null, CancellationToken.None);
+        Assert.Equal(JobStatus.Completed, res2.Job.Status);
+        Assert.False(res2.CleanedUp);
+        Assert.DoesNotContain($"/data/processing/{withoutDest.JobId}", _fs.DeletedDirectories);
+
+        // Without destination, with explicit path override: cleanup defaults to true and TargetPath becomes path.
+        var withPath = await SeedPostProcessingJobAsync(JobStatus.Processing, destination: null);
+        _fs.Directories.Add($"/data/processing/{withPath.JobId}");
+        var res3 = await _service.CompleteProcessingAsync(withPath.JobId, cleanup: null, path: "/data/media/custom", CancellationToken.None);
+        Assert.Equal("/data/media/custom", res3.Job.TargetPath);
+        Assert.True(res3.CleanedUp);
+        Assert.Contains($"/data/processing/{withPath.JobId}", _fs.DeletedDirectories);
+    }
+
+    [Fact]
+    public async Task CleanupRefusesSymlinkEscapeAndDoesNotFailCompleteOnDeleteError()
+    {
+        _options.ProcessingPath = "/data/processing";
+
+        var escaped = await SeedPostProcessingJobAsync(JobStatus.Processing, destination: "/data/media/music");
+        _fs.Directories.Add($"/data/processing/{escaped.JobId}");
+        _fs.Symlinks[$"/data/processing/{escaped.JobId}"] = "/data/downloads";
+        var res1 = await _service.CompleteProcessingAsync(escaped.JobId, cleanup: true, path: null, CancellationToken.None);
+        Assert.Equal(JobStatus.Completed, res1.Job.Status);
+        Assert.False(res1.CleanedUp);
+        Assert.Empty(_fs.DeletedDirectories);
+
+        // Delete exception after DB commit still completes the job and returns cleaned_up = false.
+        var failing = await SeedPostProcessingJobAsync(JobStatus.Processing, destination: "/data/media/music");
+        _fs.Directories.Add($"/data/processing/{failing.JobId}");
+        _fs.DeleteFailure = new IOException("permission denied");
+        var res2 = await _service.CompleteProcessingAsync(failing.JobId, cleanup: true, path: null, CancellationToken.None);
+        Assert.Equal(JobStatus.Completed, res2.Job.Status);
+        Assert.False(res2.CleanedUp);
+    }
+
+    [Fact]
+    public async Task FailRequiresErrorAndDefaultsCleanupToFalse()
+    {
+        _options.ProcessingPath = "/data/processing";
+        var job = await SeedPostProcessingJobAsync(JobStatus.Processing, destination: "/data/media/music");
+        _fs.Directories.Add($"/data/processing/{job.JobId}");
+
+        await Assert.ThrowsAsync<ConvyRequestException>(() =>
+            _service.FailProcessingAsync(job.JobId, "   ", cleanup: false, CancellationToken.None));
+
+        var failed = await _service.FailProcessingAsync(job.JobId, "ffmpeg failed", cleanup: false, CancellationToken.None);
+        Assert.Equal(JobStatus.ProcessingFailed, failed.Job.Status);
+        Assert.Equal("ffmpeg failed", failed.Job.Error);
+        Assert.False(failed.CleanedUp);
+        Assert.Empty(_fs.DeletedDirectories);
+    }
+
+    [Fact]
+    public async Task CancelOnHandedOffOrProcessingCleansStagingWithoutCancellingDownloader()
+    {
+        _options.ProcessingPath = "/data/processing";
+        var job = await SeedPostProcessingJobAsync(JobStatus.HandedOff, destination: "/data/media/music");
+        _fs.Directories.Add($"/data/processing/{job.JobId}");
+
+        var outcome = await _service.CancelWithOutcomeAsync(job.JobId, CancellationToken.None);
+
+        Assert.Equal(JobStatus.Cancelled, outcome.Job.Status);
+        Assert.True(outcome.WasPostProcessing);
+        Assert.True(outcome.CleanedUp);
+        Assert.Empty(_downloader.Cancelled);
+        Assert.Contains($"/data/processing/{job.JobId}", _fs.DeletedDirectories);
+    }
+
+    [Fact]
+    public async Task ViewIgnoresMissingDownloadOnceInPostProcessing()
+    {
+        var job = await SeedPostProcessingJobAsync(JobStatus.HandedOff, destination: "/data/media/music");
+        // Downloader does not have this item anymore (removed after handoff).
+        _downloader.Items.Clear();
+
+        var view = await _service.GetAsync(job.JobId, CancellationToken.None);
+        Assert.NotNull(view);
+        Assert.Equal(JobStatus.HandedOff, view.Status);
+        Assert.Equal(1.0, view.Progress);
+        Assert.Equal(0, _downloader.ItemReads);
+    }
+
+    [Fact]
+    public async Task MixedMultiReleasePostProcessingLeavesCompletedReleaseUntouched()
+    {
+        var now = _time.Now;
+        var created = await _store.CreateGroupAsync(
+        [
+            new JobRecord
+            {
+                Id = 0,
+                Provider = DownloadProviders.QBittorrent,
+                ItemRef = "mix-1",
+                Category = "music",
+                Title = "Album 1",
+                Status = JobStatus.HandedOff,
+                RuleInstruction = "Tag with beets.",
+                TargetPath = "/data/processing/j_1/1",
+                Destination = "/data/media/music/Album 1",
+                LastProgressAt = now,
+                CreatedAt = now,
+                UpdatedAt = now,
+            },
+            new JobRecord
+            {
+                Id = 0,
+                Provider = DownloadProviders.QBittorrent,
+                ItemRef = "mix-2",
+                Category = "movies",
+                Title = "Movie 2",
+                Status = JobStatus.Completed,
+                TargetPath = "/data/media/movies/Movie 2",
+                LastProgressAt = now,
+                CreatedAt = now,
+                UpdatedAt = now,
+                CompletedAt = now,
+            },
+        ], CancellationToken.None);
+
+        var jobId = created[0].JobId;
+        var claimed = await _service.ClaimProcessingAsync(jobId, force: false, CancellationToken.None);
+        Assert.Equal(JobStatus.Processing, claimed.Status);
+        Assert.Equal(JobStatus.Processing, claimed.Releases[0].Status);
+        Assert.Equal(JobStatus.Completed, claimed.Releases[1].Status);
+        Assert.Equal("/data/media/movies/Movie 2", claimed.Releases[1].TargetPath);
+
+        var completed = await _service.CompleteProcessingAsync(jobId, cleanup: false, path: null, CancellationToken.None);
+        Assert.Equal(JobStatus.Completed, completed.Job.Status);
+        Assert.Equal("/data/media/music/Album 1", completed.Job.Releases[0].TargetPath);
+        Assert.Equal("/data/media/movies/Movie 2", completed.Job.Releases[1].TargetPath);
+    }
+
+    private async Task<JobRecord> SeedPostProcessingJobAsync(JobStatus status, string? destination, string? error = null)
+    {
+        var now = _time.Now;
+        var created = await _store.CreateAsync(new JobRecord
+        {
+            Id = 0,
+            Provider = DownloadProviders.QBittorrent,
+            ItemRef = Guid.NewGuid().ToString("N"),
+            Category = "music",
+            Title = "Test Album",
+            Status = status,
+            Rule = "music",
+            Instruction = "Tag with beets.",
+            TargetPath = "/data/processing/placeholder",
+            Destination = destination,
+            Error = error,
+            LastProgressAt = now,
+            CreatedAt = now,
+            UpdatedAt = now,
+            CompletedAt = status.IsTerminal() ? now : null,
+        }, CancellationToken.None);
+
+        var withPath = created with { TargetPath = $"/data/processing/{created.JobId}" };
+        Assert.True(await _store.TryUpdateAsync(withPath, status, CancellationToken.None));
+        return withPath;
     }
 
     private sealed class HangingDownloader(string provider, Protocol protocol) : IDownloader

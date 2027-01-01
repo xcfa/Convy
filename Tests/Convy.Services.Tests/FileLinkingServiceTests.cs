@@ -23,6 +23,17 @@ public class FileLinkingServiceTests
             Created.Add((source, destination));
             Existing.Add(destination);
         }
+
+        public void CloneOrCopy(string source, string destination)
+        {
+            if (FailOnSource.Contains(source))
+                throw new IOException("clone failed");
+
+            Created.Add((source, destination));
+            Existing.Add(destination);
+        }
+
+        public void DeleteDirectory(string path) { }
     }
 
     private static FileLinkingService Create(FakeLinker linker) =>

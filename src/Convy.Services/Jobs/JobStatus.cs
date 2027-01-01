@@ -15,11 +15,20 @@ public enum JobStatus
     /// <summary>The client finished; placement waits for a sync cycle or a retry after an error.</summary>
     Placing,
 
+    /// <summary>Downloaded and staged for post-processing by an external agent.</summary>
+    HandedOff,
+
+    /// <summary>Claimed by an agent for post-processing.</summary>
+    Processing,
+
     /// <summary>Files are at the target path (or left in place when no rule and no sub-path apply).</summary>
     Completed,
 
     /// <summary>Downloader error, peer refusal, or placement attempts exhausted.</summary>
     Failed,
+
+    /// <summary>Post-processing failed; can be re-claimed to retry.</summary>
+    ProcessingFailed,
 
     /// <summary>Cancelled through <c>cancel_job</c>.</summary>
     Cancelled,
@@ -35,8 +44,11 @@ public static class JobStatusNames
         JobStatus.Downloading => "downloading",
         JobStatus.Stalled => "stalled",
         JobStatus.Placing => "placing",
+        JobStatus.HandedOff => "handed_off",
+        JobStatus.Processing => "processing",
         JobStatus.Completed => "completed",
         JobStatus.Failed => "failed",
+        JobStatus.ProcessingFailed => "processing_failed",
         JobStatus.Cancelled => "cancelled",
         _ => throw new ArgumentOutOfRangeException(nameof(status), status, null),
     };
@@ -63,5 +75,13 @@ public static class JobStatusNames
 
     /// <summary>Whether the status is final (the job no longer changes on its own).</summary>
     public static bool IsTerminal(this JobStatus status) =>
-        status is JobStatus.Completed or JobStatus.Failed or JobStatus.Cancelled;
+        status is JobStatus.Completed or JobStatus.Failed or JobStatus.ProcessingFailed or JobStatus.Cancelled;
+
+    /// <summary>Whether the release is in the external post-processing loop.</summary>
+    public static bool IsPostProcessing(this JobStatus status) =>
+        status is JobStatus.HandedOff or JobStatus.Processing;
+
+    /// <summary>Whether the download itself has finished (placing, post-processing, or completed).</summary>
+    public static bool IsDownloadFinished(this JobStatus status) =>
+        status is JobStatus.Placing or JobStatus.HandedOff or JobStatus.Processing or JobStatus.Completed or JobStatus.ProcessingFailed;
 }

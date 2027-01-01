@@ -147,9 +147,11 @@ public sealed class JobOptions
     public double MinFreeSpaceGb { get; set; }
 
     /// <summary>
-    /// Where jobs with an instruction are placed (hard links, one folder per job, e.g.
-    /// <c>/downloads/pending-processing/j_42</c>) for an agent to process. Same filesystem as the
-    /// downloads. Without it, such jobs' files stay where the downloader put them.
+    /// Where jobs with an instruction are staged (CoW reflinks on Btrfs/XFS with automatic copy
+    /// fallback, under <c>&lt;processing_path&gt;/&lt;job_id&gt;</c> or
+    /// <c>&lt;processing_path&gt;/&lt;job_id&gt;/&lt;release_id&gt;</c> for multi-release jobs)
+    /// for an agent to process without touching seeding files. Without it, such jobs' files stay
+    /// where the downloader put them.
     /// </summary>
     [ConfigurationKeyName("processing_path")]
     public string? ProcessingPath { get; set; }

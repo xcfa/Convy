@@ -156,6 +156,11 @@ public sealed record CancelJobResponse(
     [property: JsonPropertyName("status")] string Status,
     [property: JsonPropertyName("note")] string Note);
 
+/// <summary><c>complete_job</c> and <c>fail_job</c> response.</summary>
+public sealed record ProcessingActionResponse(
+    [property: JsonPropertyName("job")] JobDto Job,
+    [property: JsonPropertyName("cleaned_up")] bool CleanedUp);
+
 /// <summary>Progress update reported by long-running media operations (search, file listing).</summary>
 public sealed record OperationProgress(double Progress, double? Total, string? Message);
 

@@ -18,5 +18,24 @@ namespace Convy.Infrastructure.Helpers
 
             NativeLink.CreateHardLink(source, destination);
         }
+
+        public void CloneOrCopy(string source, string destination)
+        {
+            var directory = Path.GetDirectoryName(destination);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            NativeLink.CloneOrCopyFile(source, destination);
+        }
+
+        public void DeleteDirectory(string path)
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
     }
 }

@@ -112,17 +112,25 @@ public sealed record ReleaseView
     public string? Error { get; init; }
 }
 
-/// <summary>Starts, lists and cancels jobs. All MCP job tools delegate here.</summary>
+/// <summary>Result of completing or failing post-processing on a job.</summary>
+public sealed record ProcessingOutcome(JobState Job, bool CleanedUp);
+
+/// <summary>Result of cancelling a job, including whether post-processing staging was cleaned up.</summary>
+public sealed record CancelJobOutcome(JobState Job, bool WasPostProcessing, bool CleanedUp);
+
+/// <summary>Starts, lists, cancels and manages post-processing for jobs. All MCP job tools and REST endpoints delegate here.</summary>
 public sealed class JobService
 {
     private const long GiB = 1024L * 1024 * 1024;
     private const int MaxListLimit = 100;
+    private const int MaxErrorLength = 4096;
 
     private readonly IDownloaderResolver _downloaders;
     private readonly IRulesProvider _rulesProvider;
     private readonly IJobStore _store;
     private readonly JobTransitions _transitions;
     private readonly IFileSystemInspector _fileSystem;
+    private readonly IFileLinker _fileLinker;
     private readonly IOptionsMonitor<JobOptions> _options;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<JobService> _logger;
@@ -133,6 +141,7 @@ public sealed class JobService
         IJobStore store,
         JobTransitions transitions,
         IFileSystemInspector fileSystem,
+        IFileLinker fileLinker,
         IOptionsMonitor<JobOptions> options,
         TimeProvider timeProvider,
         ILogger<JobService> logger)
@@ -142,6 +151,7 @@ public sealed class JobService
         _store = store;
         _transitions = transitions;
         _fileSystem = fileSystem;
+        _fileLinker = fileLinker;
         _options = options;
         _timeProvider = timeProvider;
         _logger = logger;
@@ -235,23 +245,42 @@ public sealed class JobService
 
     /// <summary>
     /// Stops the downloads of the job's unfinished releases (data and created links are kept)
+    /// or cancels post-processing (cleaning up the staging folder without touching seeding files)
     /// and marks them cancelled.
     /// </summary>
-    public async Task<JobState> CancelAsync(string jobId, CancellationToken cancellationToken)
+    public async Task<JobState> CancelAsync(string jobId, CancellationToken cancellationToken) =>
+        (await CancelWithOutcomeAsync(jobId, cancellationToken).ConfigureAwait(false)).Job;
+
+    /// <summary>
+    /// Cancels a job and reports whether post-processing releases were cancelled and whether
+    /// the staging folder was cleaned up.
+    /// </summary>
+    public async Task<CancelJobOutcome> CancelWithOutcomeAsync(string jobId, CancellationToken cancellationToken)
     {
         var job = await GetRequiredAsync(jobId, cancellationToken).ConfigureAwait(false);
         if (job.Status.IsTerminal())
         {
-            throw new ConvyRequestException(
-                ConvyErrorCode.InvalidState,
+            throw new JobStateConflictException(
                 $"Job {job.JobId} is already {job.Status.ToName()}.",
                 new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
         }
+
+        var hadPostProcessing = false;
+        var hadDownloading = false;
 
         try
         {
             foreach (var release in job.Releases.Where(r => !r.Status.IsTerminal()))
             {
+                if (release.Status.IsPostProcessing())
+                {
+                    hadPostProcessing = true;
+                }
+                else
+                {
+                    hadDownloading = true;
+                }
+
                 await CancelReleaseAsync(release, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -266,8 +295,218 @@ public sealed class JobService
         }
 
         var cancelled = JobState.From(await _store.GetGroupAsync(job.Id, cancellationToken).ConfigureAwait(false));
+        var cleanedUp = hadPostProcessing && TryCleanupProcessingDir(cancelled);
         _logger.LogInformation("Job {JobId} cancelled.", cancelled.JobId);
-        return cancelled;
+        return new CancelJobOutcome(cancelled, WasPostProcessing: hadPostProcessing && !hadDownloading, CleanedUp: cleanedUp);
+    }
+
+    /// <summary>
+    /// Claims a handed-off (or previously failed, or forced in-progress) job for post-processing,
+    /// transitioning its post-processing releases to <see cref="JobStatus.Processing"/> with
+    /// optimistic concurrency.
+    /// </summary>
+    public async Task<JobState> ClaimProcessingAsync(string jobId, bool force, CancellationToken cancellationToken)
+    {
+        var job = await GetRequiredAsync(jobId, cancellationToken).ConfigureAwait(false);
+        var allowed = job.Status is JobStatus.HandedOff or JobStatus.ProcessingFailed
+                      || (force && job.Status == JobStatus.Processing);
+        if (!allowed)
+        {
+            throw new JobStateConflictException(
+                job.Status == JobStatus.Processing
+                    ? $"Job {job.JobId} is already being processed; pass force=true to re-claim it."
+                    : $"Job {job.JobId} cannot be claimed in status '{job.Status.ToName()}'.",
+                new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
+        }
+
+        var targets = job.Releases
+            .Where(r => r.Status is JobStatus.HandedOff or JobStatus.ProcessingFailed
+                        || (force && r.Status == JobStatus.Processing))
+            .ToList();
+        if (targets.Count == 0)
+        {
+            throw new JobStateConflictException(
+                $"Job {job.JobId} has no releases eligible for post-processing.",
+                new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
+        }
+
+        var now = _timeProvider.GetUtcNow();
+        try
+        {
+            foreach (var release in targets)
+            {
+                var updated = release with
+                {
+                    Status = JobStatus.Processing,
+                    Error = null,
+                    UpdatedAt = now,
+                    CompletedAt = null,
+                };
+
+                var saved = await _transitions.SaveAsync(release, updated, cancellationToken).ConfigureAwait(false);
+                if (saved is null)
+                {
+                    throw new JobStateConflictException(
+                        $"Job {job.JobId} was already modified by another caller.",
+                        new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
+                }
+            }
+        }
+        finally
+        {
+            var after = JobState.From(await _store.GetGroupAsync(job.Id, CancellationToken.None).ConfigureAwait(false));
+            if (after.Status != job.Status)
+            {
+                await _transitions.PublishAsync(new JobStatusChange(after, job.Status), CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+
+        var claimed = JobState.From(await _store.GetGroupAsync(job.Id, cancellationToken).ConfigureAwait(false));
+        _logger.LogInformation("Job {JobId} claimed for post-processing (force={Force}).", claimed.JobId, force);
+        return claimed;
+    }
+
+    /// <summary>
+    /// Marks a post-processing job (<see cref="JobStatus.Processing"/> or <see cref="JobStatus.HandedOff"/>)
+    /// as <see cref="JobStatus.Completed"/> and optionally cleans up its staging directory.
+    /// </summary>
+    public async Task<ProcessingOutcome> CompleteProcessingAsync(
+        string jobId, bool? cleanup, string? path, CancellationToken cancellationToken)
+    {
+        var job = await GetRequiredAsync(jobId, cancellationToken).ConfigureAwait(false);
+        if (job.Status is not (JobStatus.Processing or JobStatus.HandedOff))
+        {
+            throw new JobStateConflictException(
+                $"Job {job.JobId} cannot be completed in status '{job.Status.ToName()}'.",
+                new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
+        }
+
+        var targets = job.Releases
+            .Where(r => r.Status is JobStatus.Processing or JobStatus.HandedOff)
+            .ToList();
+        if (targets.Count == 0)
+        {
+            throw new JobStateConflictException(
+                $"Job {job.JobId} has no post-processing releases to complete.",
+                new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
+        }
+
+        var resolvedPath = string.IsNullOrWhiteSpace(path) ? null : path.Trim();
+        var shouldCleanup = cleanup ?? (resolvedPath is not null || !string.IsNullOrWhiteSpace(job.Destination));
+        var now = _timeProvider.GetUtcNow();
+
+        try
+        {
+            foreach (var release in targets)
+            {
+                var updated = release with
+                {
+                    Status = JobStatus.Completed,
+                    TargetPath = resolvedPath ?? release.Destination ?? release.TargetPath,
+                    Error = null,
+                    UpdatedAt = now,
+                    CompletedAt = now,
+                };
+
+                var saved = await _transitions.SaveAsync(release, updated, cancellationToken).ConfigureAwait(false);
+                if (saved is null)
+                {
+                    throw new JobStateConflictException(
+                        $"Job {job.JobId} was already modified by another caller.",
+                        new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
+                }
+            }
+        }
+        finally
+        {
+            var after = JobState.From(await _store.GetGroupAsync(job.Id, CancellationToken.None).ConfigureAwait(false));
+            if (after.Status != job.Status)
+            {
+                await _transitions.PublishAsync(new JobStatusChange(after, job.Status), CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+
+        var completed = JobState.From(await _store.GetGroupAsync(job.Id, cancellationToken).ConfigureAwait(false));
+        var cleanedUp = shouldCleanup && TryCleanupProcessingDir(completed);
+        _logger.LogInformation("Job {JobId} post-processing completed (cleaned_up={CleanedUp}).", completed.JobId, cleanedUp);
+        return new ProcessingOutcome(completed, cleanedUp);
+    }
+
+    /// <summary>
+    /// Marks a post-processing job (<see cref="JobStatus.Processing"/> or <see cref="JobStatus.HandedOff"/>)
+    /// as <see cref="JobStatus.ProcessingFailed"/> with <paramref name="error"/>, optionally cleaning
+    /// up its staging directory.
+    /// </summary>
+    public async Task<ProcessingOutcome> FailProcessingAsync(
+        string jobId, string? error, bool cleanup, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(error))
+        {
+            throw new ConvyRequestException(
+                ConvyErrorCode.InvalidArgument,
+                "error is required.",
+                new Dictionary<string, object?> { ["field"] = "error" });
+        }
+
+        var job = await GetRequiredAsync(jobId, cancellationToken).ConfigureAwait(false);
+        if (job.Status is not (JobStatus.Processing or JobStatus.HandedOff))
+        {
+            throw new JobStateConflictException(
+                $"Job {job.JobId} cannot be marked failed in status '{job.Status.ToName()}'.",
+                new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
+        }
+
+        var targets = job.Releases
+            .Where(r => r.Status is JobStatus.Processing or JobStatus.HandedOff)
+            .ToList();
+        if (targets.Count == 0)
+        {
+            throw new JobStateConflictException(
+                $"Job {job.JobId} has no post-processing releases to fail.",
+                new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
+        }
+
+        var trimmedError = error.Trim();
+        if (trimmedError.Length > MaxErrorLength)
+        {
+            trimmedError = trimmedError[..MaxErrorLength];
+        }
+
+        var now = _timeProvider.GetUtcNow();
+        try
+        {
+            foreach (var release in targets)
+            {
+                var updated = release with
+                {
+                    Status = JobStatus.ProcessingFailed,
+                    Error = trimmedError,
+                    UpdatedAt = now,
+                    CompletedAt = now,
+                };
+
+                var saved = await _transitions.SaveAsync(release, updated, cancellationToken).ConfigureAwait(false);
+                if (saved is null)
+                {
+                    throw new JobStateConflictException(
+                        $"Job {job.JobId} was already modified by another caller.",
+                        new Dictionary<string, object?> { ["job_id"] = job.JobId, ["status"] = job.Status.ToName() });
+                }
+            }
+        }
+        finally
+        {
+            var after = JobState.From(await _store.GetGroupAsync(job.Id, CancellationToken.None).ConfigureAwait(false));
+            if (after.Status != job.Status)
+            {
+                await _transitions.PublishAsync(new JobStatusChange(after, job.Status), CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+
+        var failed = JobState.From(await _store.GetGroupAsync(job.Id, cancellationToken).ConfigureAwait(false));
+        var cleanedUp = cleanup && TryCleanupProcessingDir(failed);
+        _logger.LogWarning("Job {JobId} post-processing failed: {Error} (cleaned_up={CleanedUp}).", failed.JobId, trimmedError, cleanedUp);
+        return new ProcessingOutcome(failed, cleanedUp);
     }
 
     /// <summary>One job with its live state (its active releases asked of their downloaders), or <c>null</c> for an unknown id.</summary>
@@ -340,7 +579,7 @@ public sealed class JobService
         // Progress over all releases: a release past downloading counts as fully downloaded.
         var sizes = releases.Select(r => r.TotalBytes ?? r.Release.SizeBytes).ToList();
         var done = releases
-            .Select((r, i) => r.DownloadedBytes ?? (r.Status is JobStatus.Completed or JobStatus.Placing ? sizes[i] ?? 0 : 0))
+            .Select((r, i) => r.DownloadedBytes ?? (r.Status.IsDownloadFinished() ? sizes[i] ?? 0 : 0))
             .ToList();
         double? progress = sizes.All(s => s is not null) && sizes.Sum(s => s!.Value) > 0
             ? Math.Clamp((double)done.Sum() / sizes.Sum(s => s!.Value), 0, 1)
@@ -363,13 +602,13 @@ public sealed class JobService
     private async Task<ReleaseView> ViewReleaseAsync(
         JobRecord release, Dictionary<string, string> unreachable, CancellationToken cancellationToken)
     {
-        if (release.Status.IsTerminal())
+        if (release.Status.IsTerminal() || release.Status.IsPostProcessing())
         {
             return new ReleaseView
             {
                 Release = release,
                 Status = release.Status,
-                Progress = release.Status == JobStatus.Completed ? 1 : null,
+                Progress = release.Status.IsDownloadFinished() ? 1 : null,
                 Error = release.Error,
             };
         }
@@ -547,19 +786,25 @@ public sealed class JobService
     }
 
     /// <summary>
-    /// Records the cancellation of one release first, then stops its download: once the
-    /// release is final, the sync worker cannot turn the stopped download into "failed" in
-    /// between. If the download cannot be stopped, the release is restored and the error rethrown.
+    /// Records the cancellation of one release first, then stops its download (unless it is
+    /// already in post-processing, where the seeding download stays intact): once the release is
+    /// final, the sync worker cannot turn the stopped download into "failed" in between. If the
+    /// download cannot be stopped, the release is restored and the error rethrown.
     /// </summary>
     private async Task CancelReleaseAsync(JobRecord release, CancellationToken cancellationToken)
     {
-        var downloader = _downloaders.FindByProvider(release.Provider)
+        var isPostProcessing = release.Status.IsPostProcessing();
+        IDownloader? downloader = null;
+        if (!isPostProcessing)
+        {
+            downloader = _downloaders.FindByProvider(release.Provider)
                          ?? throw new ConvyRequestException(
                              ConvyErrorCode.DownloaderError,
                              $"Downloader '{release.Provider}' is not configured.",
                              new Dictionary<string, object?> { ["provider"] = release.Provider });
+        }
 
-        // The sync worker may update the release concurrently; retry on its fresh state.
+        // The sync worker or a processing agent may update the release concurrently; retry on its fresh state.
         JobRecord? cancelled = null;
         for (var attempt = 0; attempt < 5 && cancelled is null; attempt++)
         {
@@ -575,6 +820,8 @@ public sealed class JobService
                 {
                     return;
                 }
+
+                isPostProcessing = release.Status.IsPostProcessing();
             }
         }
 
@@ -583,15 +830,62 @@ public sealed class JobService
             throw new InvalidOperationException($"Job {release.JobId} kept changing; cancellation was not recorded.");
         }
 
+        if (isPostProcessing)
+        {
+            // Seeding download stays intact; only the post-processing stage is cancelled.
+            return;
+        }
+
         try
         {
-            await downloader.CancelAsync(release.ItemRef, cancellationToken).ConfigureAwait(false);
+            await downloader!.CancelAsync(release.ItemRef, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
             // The download keeps running, so the release is not cancelled after all.
             await _transitions.SaveAsync(cancelled, release, CancellationToken.None).ConfigureAwait(false);
             throw;
+        }
+    }
+
+    private bool TryCleanupProcessingDir(JobState job)
+    {
+        var processingPath = _options.CurrentValue.ProcessingPath;
+        if (string.IsNullOrWhiteSpace(processingPath))
+        {
+            return false;
+        }
+
+        var baseDir = processingPath.Trim();
+        var candidate = Path.Combine(baseDir, job.JobId);
+
+        var realBase = Path.TrimEndingDirectorySeparator(_fileSystem.GetRealPath(baseDir));
+        var realCandidate = Path.TrimEndingDirectorySeparator(_fileSystem.GetRealPath(candidate));
+
+        if (string.Equals(realBase, realCandidate, StringComparison.Ordinal)
+            || !SubpathValidator.IsInside(realBase, realCandidate))
+        {
+            _logger.LogWarning(
+                "Refusing to delete processing directory '{Candidate}' for job {JobId}: outside '{Base}'.",
+                candidate, job.JobId, baseDir);
+            return false;
+        }
+
+        if (!_fileSystem.DirectoryExists(candidate))
+        {
+            return false;
+        }
+
+        try
+        {
+            _fileLinker.DeleteDirectory(candidate);
+            _logger.LogInformation("Cleaned up processing directory '{Directory}' for job {JobId}.", candidate, job.JobId);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to clean up processing directory '{Directory}' for job {JobId}.", candidate, job.JobId);
+            return false;
         }
     }
 
@@ -608,10 +902,7 @@ public sealed class JobService
         var releases = await _store.GetGroupAsync(id, cancellationToken).ConfigureAwait(false);
         return releases.Count > 0
             ? JobState.From(releases)
-            : throw new ConvyRequestException(
-                ConvyErrorCode.NotFound,
-                $"Job {jobId} does not exist.",
-                new Dictionary<string, object?> { ["job_id"] = jobId });
+            : throw new JobNotFoundException(jobId);
     }
 
     private IDownloader ResolveDownloader(Protocol protocol)

@@ -27,8 +27,11 @@ const jobTones: Record<string, Tone> = {
   downloading: "info",
   stalled: "warn",
   placing: "info",
+  handed_off: "warn",
+  processing: "info",
   completed: "ok",
   failed: "bad",
+  processing_failed: "bad",
   cancelled: "neutral",
 };
 
