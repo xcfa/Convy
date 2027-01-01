@@ -116,6 +116,8 @@ serilog:
 #     path_hint: Title (Year)
 #     qbittorrent_category: Movies
 #     sources: [prowlarr-12, prowlarr-20, prowlarr-7]
+#     preferences: |            # optional; surfaced to agents via MCP prompts
+#       Prefer 2160p HDR BDRip/WEB-DL over BDRemux. Require Russian audio.
 #     options:
 #       prowlarr:
 #         categories: [2000]      # Newznab ids: 2000 movies, 3000 audio, 5000 TV
@@ -124,6 +126,8 @@ serilog:
 #     path_hint: Artist/Year - Album
 #     qbittorrent_category: Music
 #     sources: [slskd, prowlarr-15]
+#     preferences: |            # optional; surfaced to agents via MCP prompts
+#       Prefer MP3 320 kbps / AAC 256+ over FLAC unless lossless is requested.
 #     options:
 #       prowlarr:
 #         categories: [3000]
@@ -133,11 +137,18 @@ serilog:
 #     description: Anything that fits no other category
 #     qbittorrent_category: Other
 #
+# mcp:
+#   # apiKey: …                  # pass via MCP__APIKEY env/secret, not here
+#   preferences: |               # optional global preferences surfaced via MCP prompts
+#     Prefer well-seeded complete releases; always confirm before downloading.
+#   task_ttl_min: 30             # in-memory TTL for experimental MCP Tasks (minutes)
+#   task_poll_interval_ms: 1000  # suggested poll interval for MCP Tasks (milliseconds)
+#
 # search:
 #   batch_size: 3              # sources per search / search_next step
 #   max_query_variants: 3      # extra title variants are dropped
 #   source_timeout_sec: 20     # per source request
-#   max_results: 30            # per step; the rest is dropped ("shown N of M")
+#   max_results: 30            # results per page; fetch more via search_next with offset
 #   cache_ttl_hours: 6         # how long result ids stay valid
 #
 # files:
@@ -206,6 +217,7 @@ serilog:
 #   max_placement_attempts: 10   # failed hard-link attempts before the job fails
 #   max_size_gb: 0               # largest allowed job; 0 = no limit
 #   min_free_space_gb: 0         # space that must stay free in the download directory
+#   downloader_query_timeout_sec: 5  # per-call timeout when querying a downloader in get_jobs / get_job
 #   processing_path: /data/downloads/pending-processing
 #                                # jobs with an instruction are hard-linked into <processing_path>/<job_id>
 #                                # for an agent to process (same filesystem as the downloads); without it

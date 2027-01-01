@@ -154,5 +154,12 @@ public sealed class JobOptions
     [ConfigurationKeyName("processing_path")]
     public string? ProcessingPath { get; set; }
 
+    /// <summary>Per-call timeout when querying a downloader for a job's live state.</summary>
+    [ConfigurationKeyName("downloader_query_timeout_sec")]
+    public double DownloaderQueryTimeoutSeconds { get; set; } = 5;
+
     public TimeSpan StalledAfter => TimeSpan.FromMinutes(StalledAfterMinutes);
+
+    public TimeSpan DownloaderQueryTimeout =>
+        TimeSpan.FromSeconds(DownloaderQueryTimeoutSeconds > 0 ? DownloaderQueryTimeoutSeconds : 5);
 }
