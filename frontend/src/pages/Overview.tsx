@@ -3,19 +3,30 @@ import { api, type UiStatus } from "../api";
 import { Badge, Card, Empty, ErrorBanner } from "../components";
 import { ago, dateTimeText, duration } from "../format";
 import { href } from "../route";
-import { usePolling } from "../usePolling";
+import { useEventSource } from "../useEventSource";
 
 const jobOrder = ["queued", "downloading", "stalled", "placing", "handed_off", "processing", "completed", "failed", "processing_failed", "cancelled"];
 
 export function Overview() {
-  const { data, error, reload } = usePolling(api.status, 5000);
+  const [data, setData] = useState<UiStatus>();
   const [syncMessage, setSyncMessage] = useState<string>();
+
+  const { error } = useEventSource(api.statusStreamUrl(), {
+    handlers: {
+      status: (event) => {
+        try {
+          setData(JSON.parse(event.data) as UiStatus);
+        } catch {
+          // Ignore malformed event payloads.
+        }
+      },
+    },
+  });
 
   async function syncNow() {
     try {
       await api.sync();
       setSyncMessage("Sync queued.");
-      window.setTimeout(reload, 1000);
     } catch (e) {
       setSyncMessage(e instanceof Error ? e.message : String(e));
     }

@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Threading.Channels;
 using Convy.Services.Extensions;
+using Convy.Services.Ui;
 using Convy.Services.Webhooks;
 using Convy.Sources;
 using Microsoft.Extensions.Logging;
@@ -59,6 +60,7 @@ public sealed class SourceRegistry : ISourceRegistry, IDisposable
     private readonly ISourceHealth _health;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<SourceRegistry> _logger;
+    private readonly IUiStatusNotifier? _statusNotifier;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly object _stateLock = new();
     private readonly Dictionary<string, IReadOnlyList<IContentSource>> _lastKnown = new(StringComparer.Ordinal);
@@ -74,13 +76,18 @@ public sealed class SourceRegistry : ISourceRegistry, IDisposable
     private volatile Snapshot? _snapshot;
 
     public SourceRegistry(
-        IEnumerable<ISourceProvider> providers, ISourceHealth health, TimeProvider timeProvider, ILogger<SourceRegistry> logger)
+        IEnumerable<ISourceProvider> providers,
+        ISourceHealth health,
+        TimeProvider timeProvider,
+        ILogger<SourceRegistry> logger,
+        IUiStatusNotifier? statusNotifier = null)
     {
         _providers = providers.ToList();
         _extensionHosts = _providers.OfType<ExtensionHost>().ToList();
         _health = health;
         _timeProvider = timeProvider;
         _logger = logger;
+        _statusNotifier = statusNotifier;
         foreach (var host in _extensionHosts)
         {
             host.Unloaded += OnExtensionUnloaded;
@@ -159,6 +166,7 @@ public sealed class SourceRegistry : ISourceRegistry, IDisposable
 
     private void OnExtensionUnloaded(ExtensionUnloaded unloaded)
     {
+        var updated = false;
         lock (_stateLock)
         {
             if (_refreshing)
@@ -190,7 +198,13 @@ public sealed class SourceRegistry : ISourceRegistry, IDisposable
                     ? current.Errors
                     : current.Errors.Where(e => !providerSet.Contains(e.Provider)).ToList();
                 _snapshot = new Snapshot(sources, errors, current.RefreshedAt);
+                updated = true;
             }
+        }
+
+        if (updated)
+        {
+            _statusNotifier?.Notify();
         }
     }
 
@@ -313,6 +327,7 @@ public sealed class SourceRegistry : ISourceRegistry, IDisposable
                     _health.Report(id, status, message);
                 }
 
+                _statusNotifier?.Notify();
                 return snapshot;
             }
             finally

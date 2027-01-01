@@ -49,6 +49,7 @@ public static class UiSetup
 
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(new UiState(mode, problem));
+        builder.Services.AddSingleton<IUiStatusNotifier, UiStatusNotifier>();
         builder.Services.AddSingleton<UiStatusService>();
         builder.Services.AddSingleton<UiLogService>();
         builder.Services.AddSingleton<DataBrowserService>();
@@ -329,3 +330,11 @@ public static class UiSetup
 
 /// <summary>The UI mode chosen at startup, and why the UI is off when it is.</summary>
 public sealed record UiState(UiMode Mode, string? Problem);
+
+/// <summary>Intervals used by UI Server-Sent Events streams.</summary>
+public sealed class UiSseOptions
+{
+    public TimeSpan LogKeepAliveInterval { get; set; } = TimeSpan.FromSeconds(15);
+    public TimeSpan StatusHeartbeatInterval { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan StatusDebounceInterval { get; set; } = TimeSpan.FromMilliseconds(150);
+}

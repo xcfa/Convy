@@ -10,6 +10,7 @@ import type {
   IndexInput,
   Job,
   Level,
+  LogEntry,
   LogPage,
   SourceSettingsInput,
   UiStatus,
@@ -111,9 +112,102 @@ function compare(a: unknown, b: unknown): number {
   return String(a ?? "").localeCompare(String(b ?? ""));
 }
 
-/** A failing endpoint, for the error stories. Stays in force: the pages poll. */
+const sseEncoder = new TextEncoder();
+const sseHeaders = {
+  "Content-Type": "text/event-stream; charset=utf-8",
+  "Cache-Control": "no-cache",
+};
+
+const statusListeners = new Set<() => void>();
+const logListeners = new Set<(entry: LogEntry) => void>();
+
+function formatSseEvent(event: string, data: unknown, id?: number): Uint8Array {
+  const idLine = id !== undefined ? `id: ${id}\n` : "";
+  return sseEncoder.encode(`${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function createSseResponse(
+  request: Request,
+  setup: (send: (chunk: Uint8Array) => void) => (() => void) | void,
+) {
+  let closed = false;
+  let teardown: (() => void) | void;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    request.signal.removeEventListener("abort", cleanup);
+    try {
+      teardown?.();
+    } catch {
+      // Ignore teardown errors on cancelled streams.
+    }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const send = (chunk: Uint8Array) => {
+        if (closed) return;
+        try {
+          controller.enqueue(chunk);
+        } catch {
+          cleanup();
+        }
+      };
+
+      request.signal.addEventListener("abort", cleanup, { once: true });
+      if (request.signal.aborted) {
+        cleanup();
+        return;
+      }
+
+      teardown = setup(send);
+    },
+    cancel() {
+      cleanup();
+    },
+  });
+
+  return new HttpResponse(stream, { status: 200, headers: sseHeaders });
+}
+
+function buildStatus(): UiStatus {
+  const { status, jobs } = store.data;
+  const counts: Record<string, number> = {};
+  for (const job of jobs) counts[job.status] = (counts[job.status] ?? 0) + 1;
+  return { ...status, now: new Date().toISOString(), jobs: counts };
+}
+
+function matchesLogFilter(entry: LogEntry, minLevel: number, text: string, job: string | null): boolean {
+  return (
+    levels.indexOf(entry.level) >= minLevel &&
+    (!job || entry.job_id === job) &&
+    (!text ||
+      entry.job_id === text ||
+      [entry.message, entry.category, entry.exception].some((part) => part?.toLowerCase().includes(text)))
+  );
+}
+
+function emitStatus() {
+  for (const listener of statusListeners) listener();
+}
+
+function emitLog(level: LogEntry["level"], category: string, message: string, jobId: string | null = null) {
+  addLog(level, category, message, jobId);
+  const entry = store.data.logs.at(-1);
+  if (entry) {
+    for (const listener of logListeners) listener(entry);
+  }
+}
+
+/** A failing endpoint, for the error stories (stays in force across retries and polls). */
 export function failing(path: string, error: string, status = 500) {
   return http.get(path, () => refuse(error, status));
+}
+
+/** A failing SSE endpoint (HTTP 500), for error stories; EventSource does not expose response bodies. */
+export function failingStream(path: string, status = 500) {
+  return http.get(path, () => new HttpResponse(null, { status }));
 }
 
 /** An endpoint that never answers, for the loading stories. */
@@ -124,25 +218,39 @@ export function pending(path: string) {
   });
 }
 
+/** An SSE endpoint that keeps the stream open without emitting events, for loading stories. */
+export function pendingStream(path: string) {
+  return http.get(path, ({ request }) => createSseResponse(request, () => {}));
+}
+
 export const httpHandlers = [
   http.get("/api/ui/me", () => HttpResponse.json(store.data.user)),
 
   // Back to the page itself, never to /auth: "/" on the dev server, the story's own frame in Storybook.
   http.post("/auth/logout", () => HttpResponse.json({ redirect: window.location.pathname + window.location.search })),
 
-  http.get("/api/ui/status", () => {
-    const { status, jobs } = store.data;
-    const counts: Record<string, number> = {};
-    for (const job of jobs) counts[job.status] = (counts[job.status] ?? 0) + 1;
-    return HttpResponse.json<UiStatus>({ ...status, now: new Date().toISOString(), jobs: counts });
-  }),
+  http.get("/api/ui/status", () => HttpResponse.json<UiStatus>(buildStatus())),
+
+  http.get("/api/ui/status/stream", ({ request }) =>
+    createSseResponse(request, (send) => {
+      const push = () => send(formatSseEvent("status", buildStatus()));
+      push();
+      statusListeners.add(push);
+      const timer = window.setInterval(push, 30_000);
+      return () => {
+        statusListeners.delete(push);
+        window.clearInterval(timer);
+      };
+    }),
+  ),
 
   http.post("/api/ui/sync", () => {
     const { status } = store.data;
     const now = new Date().toISOString();
     status.sync = { ...status.sync, last_started_at: now, last_finished_at: now, last_error: null };
     status.downloaders = status.downloaders.map((d) => (d.ok ? { ...d, last_sync_at: now } : d));
-    addLog("Information", "Convy.Services.SyncService", "Sync cycle asked for in the web UI finished: nothing new");
+    emitLog("Information", "Convy.Services.SyncService", "Sync cycle asked for in the web UI finished: nothing new");
+    emitStatus();
     return new HttpResponse(null, { status: 202 });
   }),
 
@@ -164,7 +272,8 @@ export const httpHandlers = [
     for (const release of job.releases ?? []) {
       if (!finished.has(release.status)) release.status = "cancelled";
     }
-    addLog("Information", "Convy.Services.Jobs.JobService", "Job cancelled in the web UI", id);
+    emitLog("Information", "Convy.Services.Jobs.JobService", "Job cancelled in the web UI", id);
+    emitStatus();
     return HttpResponse.json({
       job_id: id,
       status: job.status,
@@ -181,18 +290,49 @@ export const httpHandlers = [
     const text = (query.get("q") ?? "").toLowerCase();
     const job = query.get("job");
     const { logs } = store.data;
-    const entries = logs.filter(
-      (e) =>
-        e.seq > after &&
-        levels.indexOf(e.level) >= level &&
-        (!job || e.job_id === job) &&
-        (!text ||
-          e.job_id === text ||
-          [e.message, e.category, e.exception].some((part) => part?.toLowerCase().includes(text))),
-    );
+    const entries = logs.filter((e) => e.seq > after && matchesLogFilter(e, level, text, job));
     return HttpResponse.json<LogPage>({
       entries: entries.slice(-Number(query.get("limit") ?? 500)),
       last_seq: logs.at(-1)?.seq ?? 0,
+    });
+  }),
+
+  http.get("/api/ui/logs/stream", ({ request }) => {
+    const query = new URL(request.url).searchParams;
+    const afterParam = Number(query.get("after") ?? 0);
+    const lastEventIdHeader = Number(request.headers.get("Last-Event-ID"));
+    const after = Number.isFinite(lastEventIdHeader) && lastEventIdHeader >= 0
+      ? Math.max(Number.isFinite(afterParam) ? afterParam : 0, lastEventIdHeader)
+      : Number.isFinite(afterParam)
+        ? afterParam
+        : 0;
+    const level = levels.indexOf((query.get("level") as Level | null) ?? "Information");
+    const text = (query.get("q") ?? "").toLowerCase();
+    const job = query.get("job");
+    const limit = Number(query.get("limit") ?? 500);
+
+    return createSseResponse(request, (send) => {
+      const { logs } = store.data;
+      const initial = logs.filter((e) => e.seq > after && matchesLogFilter(e, level, text, job)).slice(-limit);
+      let lastSeq = logs.at(-1)?.seq ?? 0;
+
+      for (const entry of initial) {
+        send(formatSseEvent("log", entry, entry.seq));
+      }
+      send(formatSseEvent("ready", { last_seq: lastSeq }));
+
+      const onLog = (entry: LogEntry) => {
+        if (entry.seq <= lastSeq) return;
+        lastSeq = entry.seq;
+        if (matchesLogFilter(entry, level, text, job)) {
+          send(formatSseEvent("log", entry, entry.seq));
+        }
+      };
+
+      logListeners.add(onLog);
+      return () => {
+        logListeners.delete(onLog);
+      };
     });
   }),
 
