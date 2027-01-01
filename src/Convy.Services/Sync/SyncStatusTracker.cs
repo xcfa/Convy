@@ -1,3 +1,5 @@
+using Convy.Services.Ui;
+
 namespace Convy.Services.Sync;
 
 /// <summary>Outcome of the last sync of one downloader.</summary>
@@ -20,7 +22,13 @@ public sealed class SyncStatusTracker
 {
     private readonly object _gate = new();
     private readonly Dictionary<string, DownloaderSyncResult> _downloaders = new(StringComparer.Ordinal);
+    private readonly IUiStatusNotifier? _statusNotifier;
     private SyncCycleResult? _lastCycle;
+
+    public SyncStatusTracker(IUiStatusNotifier? statusNotifier = null)
+    {
+        _statusNotifier = statusNotifier;
+    }
 
     public SyncCycleResult? LastCycle
     {
@@ -41,15 +49,18 @@ public sealed class SyncStatusTracker
     public void CycleStarted(DateTimeOffset at)
     {
         lock (_gate) _lastCycle = new SyncCycleResult(at, null, null);
+        _statusNotifier?.Notify();
     }
 
     public void CycleFinished(DateTimeOffset at, string? error)
     {
         lock (_gate) _lastCycle = (_lastCycle ?? new SyncCycleResult(at, null, null)) with { FinishedAt = at, Error = error };
+        _statusNotifier?.Notify();
     }
 
     public void DownloaderSynced(DownloaderSyncResult result)
     {
         lock (_gate) _downloaders[result.Provider] = result;
+        _statusNotifier?.Notify();
     }
 }
