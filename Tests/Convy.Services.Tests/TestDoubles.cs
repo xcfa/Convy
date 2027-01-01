@@ -292,6 +292,54 @@ internal sealed class StaticOptions<T> : IOptionsMonitor<T>
     public IDisposable? OnChange(Action<T, string?> listener) => null;
 }
 
+internal sealed class MutableOptions<T> : IOptionsMonitor<T>
+{
+    private readonly List<Action<T, string?>> _listeners = [];
+    private T _current;
+
+    public MutableOptions(T value) => _current = value;
+
+    public T CurrentValue => _current;
+
+    public T Get(string? name) => _current;
+
+    public void Update(T value)
+    {
+        _current = value;
+        Action<T, string?>[] snapshot;
+        lock (_listeners)
+        {
+            snapshot = [.. _listeners];
+        }
+
+        foreach (var listener in snapshot)
+        {
+            listener(value, Microsoft.Extensions.Options.Options.DefaultName);
+        }
+    }
+
+    public IDisposable OnChange(Action<T, string?> listener)
+    {
+        lock (_listeners)
+        {
+            _listeners.Add(listener);
+        }
+
+        return new Registration(_listeners, listener);
+    }
+
+    private sealed class Registration(List<Action<T, string?>> listeners, Action<T, string?> listener) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (listeners)
+            {
+                listeners.Remove(listener);
+            }
+        }
+    }
+}
+
 internal static class TestFactories
 {
     public static JobService CreateJobService(

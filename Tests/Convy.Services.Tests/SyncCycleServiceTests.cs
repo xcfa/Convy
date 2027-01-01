@@ -729,7 +729,8 @@ public sealed class SyncCycleServiceTests : IDisposable
     {
         var store = new Downloaders.Opds.EfOpdsDownloadStore(_db);
         var opds = new Downloaders.Opds.OpdsDownloader(
-            "/data/downloads/opds", store, new Downloaders.Opds.OpdsDownloadQueue(), _time,
+            new StaticOptions<Downloaders.Opds.OpdsOptions>(new Downloaders.Opds.OpdsOptions { DownloadsPath = "/data/downloads/opds" }),
+            store, new Downloaders.Opds.OpdsDownloadQueue(), _time,
             NullLogger<Downloaders.Opds.OpdsDownloader>.Instance);
         var resolver = new DownloaderResolver([opds]);
         var cycle = TestFactories.CreateSyncCycleService(

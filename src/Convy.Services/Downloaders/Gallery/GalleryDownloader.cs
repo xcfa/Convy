@@ -4,6 +4,7 @@ using Convy.Services.Diagnostics;
 using Convy.Services.Downloads;
 using Convy.Sources;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace Convy.Services.Downloaders.Gallery;
 
@@ -15,16 +16,16 @@ namespace Convy.Services.Downloaders.Gallery;
 /// </summary>
 public sealed class GalleryDownloader : IDownloader
 {
-    private readonly string _downloadsPath;
+    private readonly IOptionsMonitor<GalleryOptions> _options;
     private readonly IGalleryDownloadStore _store;
     private readonly GalleryDownloadQueue _queue;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<GalleryDownloader> _logger;
 
     public GalleryDownloader(
-        string downloadsPath, IGalleryDownloadStore store, GalleryDownloadQueue queue, TimeProvider timeProvider, ILogger<GalleryDownloader> logger)
+        IOptionsMonitor<GalleryOptions> options, IGalleryDownloadStore store, GalleryDownloadQueue queue, TimeProvider timeProvider, ILogger<GalleryDownloader> logger)
     {
-        _downloadsPath = downloadsPath;
+        _options = options;
         _store = store;
         _queue = queue;
         _timeProvider = timeProvider;
@@ -43,6 +44,7 @@ public sealed class GalleryDownloader : IDownloader
             throw new ConvyRequestException("A gallery is downloaded whole: it has no files to select.");
         }
 
+        var downloadsPath = GetRequiredDownloadsPath();
         var itemRef = GetItemRef(gallery);
         var existing = await _store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
         var folder = SafeName(gallery.Title);
@@ -54,7 +56,7 @@ public sealed class GalleryDownloader : IDownloader
             Title = gallery.Title,
             Folder = folder,
             FileName = folder + ".cbz",
-            SavePath = Path.Combine(_downloadsPath, SafeName(gallery.SourceId), Key(gallery.ContentId)),
+            SavePath = Path.Combine(downloadsPath, SafeName(gallery.SourceId), Key(gallery.ContentId)),
             Category = options.Category,
             PagesTotal = gallery.PageCount,
             State = GalleryDownloadState.Queued,
@@ -132,12 +134,26 @@ public sealed class GalleryDownloader : IDownloader
     /// <remarks>The directory belongs to Convy, so it is created when missing.</remarks>
     public Task<IReadOnlyList<string>> GetDownloadDirectoriesAsync(CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(_downloadsPath);
-        return Task.FromResult<IReadOnlyList<string>>([_downloadsPath]);
+        var downloadsPath = TryGetDownloadsPath();
+        if (downloadsPath is null)
+        {
+            return Task.FromResult<IReadOnlyList<string>>([]);
+        }
+
+        Directory.CreateDirectory(downloadsPath);
+        return Task.FromResult<IReadOnlyList<string>>([downloadsPath]);
     }
 
     public Task<string?> GetDownloadDirectoryAsync(AddOptions options, CancellationToken cancellationToken) =>
-        Task.FromResult<string?>(_downloadsPath);
+        Task.FromResult(TryGetDownloadsPath());
+
+    private string? TryGetDownloadsPath() =>
+        string.IsNullOrWhiteSpace(_options.CurrentValue.DownloadsPath)
+            ? null
+            : _options.CurrentValue.DownloadsPath.Trim();
+
+    private string GetRequiredDownloadsPath() =>
+        TryGetDownloadsPath() ?? throw new InvalidOperationException("gallery.downloads_path is not configured.");
 
     /// <summary>The stored download behind an item, for the REST API (pages, the archive's path).</summary>
     public Task<GalleryDownload?> FindAsync(string itemRef, CancellationToken cancellationToken) => _store.GetAsync(itemRef, cancellationToken);

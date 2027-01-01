@@ -2,6 +2,8 @@ using System.Threading.Tasks;
 using Convy.Configuration;
 using Convy.Data.Context;
 using Convy.Health;
+using Convy.Services;
+using Convy.Services.Retention;
 using Convy.Services.Settings;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.EntityFrameworkCore;
@@ -9,6 +11,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace Convy.Startup;
 
@@ -67,6 +70,15 @@ public static class ConvyPersistenceExtensions
             return new UserSettingsService(dbFactory,
                 ct => dbConfigSource.Provider?.ReloadAsync(ct) ?? Task.CompletedTask);
         });
+
+        // Background SQLite retention cleanup.
+        builder.Services
+            .AddOptions<RetentionOptions>()
+            .Bind(builder.Configuration.GetSection(RetentionOptions.SectionName))
+            .ValidateOnStart();
+        builder.Services.AddSingleton<IValidateOptions<RetentionOptions>, ValidateRetentionOptions>();
+        builder.Services.AddSingleton<IRetentionService, RetentionService>();
+        builder.Services.AddHostedService<RetentionWorker>();
 
         return builder;
     }

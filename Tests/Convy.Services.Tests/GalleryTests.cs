@@ -21,12 +21,14 @@ internal sealed class GalleryHarness : IDisposable
     public GalleryHarness(FakeCaptchaService? captcha = null)
     {
         Downloads = Directory.CreateTempSubdirectory("convy-gallery-").FullName;
+        Options = new GalleryOptions { DownloadsPath = Downloads, Category = "manga", ParallelPages = 2, PageTimeoutSeconds = 10 };
+        OptionsMonitor = new MutableOptions<GalleryOptions>(Options);
         Host = Extensions.Host(Web, time: Time, captcha: captcha);
         Registry = new SourceRegistry([Host], Media.Health(), Time, NullLogger<SourceRegistry>.Instance);
         Registry.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
         Store = new EfGalleryDownloadStore(Db);
-        Downloader = new GalleryDownloader(Downloads, Store, Queue, Time, NullLogger<GalleryDownloader>.Instance);
-        Runner = new GalleryDownloadRunner(Store, Registry, Queue, new StaticOptions<GalleryOptions>(Options), Time, NullLogger<GalleryDownloadRunner>.Instance);
+        Downloader = new GalleryDownloader(OptionsMonitor, Store, Queue, Time, NullLogger<GalleryDownloader>.Instance);
+        Runner = new GalleryDownloadRunner(Store, Registry, Queue, OptionsMonitor, Time, NullLogger<GalleryDownloadRunner>.Instance);
         JobStore = new EfJobStore(Db);
         var fakeFs = new FakeFileSystem();
         Jobs = TestFactories.CreateJobService(
@@ -39,7 +41,7 @@ internal sealed class GalleryHarness : IDisposable
         };
         Api = new GalleryApiService(
             Registry, Media.Catalog(categories), Jobs, JobStore, new DownloaderResolver([Downloader]),
-            new StaticOptions<GalleryOptions>(Options), new StaticOptions<SearchOptions>(new SearchOptions { SourceTimeoutSeconds = 5 }));
+            OptionsMonitor, new StaticOptions<SearchOptions>(new SearchOptions { SourceTimeoutSeconds = 5 }));
     }
 
     public FakeSiteHandler Web { get; } = new();
@@ -48,7 +50,8 @@ internal sealed class GalleryHarness : IDisposable
     public string Downloads { get; }
     public Convy.Services.Extensions.ExtensionHost Host { get; }
     public SourceRegistry Registry { get; }
-    public GalleryOptions Options { get; } = new() { Category = "manga", ParallelPages = 2, PageTimeoutSeconds = 10 };
+    public GalleryOptions Options { get; }
+    public MutableOptions<GalleryOptions> OptionsMonitor { get; }
     public EfGalleryDownloadStore Store { get; }
     public GalleryDownloadQueue Queue { get; } = new();
     public GalleryDownloader Downloader { get; }
@@ -298,6 +301,40 @@ public class GalleryDownloaderTests
         Assert.True(Encoding.UTF8.GetByteCount(emoji) <= GalleryDownloader.MaxNameBytes);
         Assert.Equal(0, emoji.Length % 2); // never half a surrogate pair
         Assert.Equal(200, GalleryDownloader.SafeName(new string('a', 250)).Length);
+    }
+
+    [Fact]
+    public async Task PicksUpUpdatedDownloadsPathFromOptionsMonitor()
+    {
+        using var h = new GalleryHarness();
+        var updatedPath = Path.Combine(Path.GetTempPath(), $"convy-gallery-new-{Guid.NewGuid():N}");
+        try
+        {
+            Assert.Equal(h.Downloads, await h.Downloader.GetDownloadDirectoryAsync(new AddOptions(null), CancellationToken.None));
+
+            h.OptionsMonitor.Update(new GalleryOptions
+            {
+                DownloadsPath = updatedPath,
+                Category = h.Options.Category,
+                ParallelPages = h.Options.ParallelPages,
+                PageTimeoutSeconds = h.Options.PageTimeoutSeconds,
+            });
+
+            Assert.Equal(updatedPath, await h.Downloader.GetDownloadDirectoryAsync(new AddOptions(null), CancellationToken.None));
+            Assert.Equal([updatedPath], await h.Downloader.GetDownloadDirectoriesAsync(CancellationToken.None));
+            Assert.True(Directory.Exists(updatedPath));
+
+            var itemRef = await h.AddAsync("g-reloaded", "Reloaded");
+            var stored = (await h.Store.GetAsync(itemRef, CancellationToken.None))!;
+            Assert.StartsWith(updatedPath, stored.SavePath, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(updatedPath))
+            {
+                Directory.Delete(updatedPath, recursive: true);
+            }
+        }
     }
 }
 

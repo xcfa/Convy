@@ -32,9 +32,10 @@
 # ── Logging (Serilog) ──────────────────────────────────────────────────────
 # Console output and baseline levels are configured in code (always on, so Docker
 # stdout is never lost). This section ADDS the file sinks: everything goes to
-# access.log, and Warning/Error/Fatal additionally go to error.log. Files grow
-# unbounded — set up rotation yourself (logrotate with `copytruncate`, since the
-# process keeps the file handle open).
+# access.log, and Warning/Error/Fatal additionally go to error.log. Files rotate
+# daily and when they reach 50 MB (keeping up to 14 files per sink by default);
+# adjust rollingInterval, fileSizeLimitBytes, rollOnFileSizeLimit, and
+# retainedFileCountLimit below as needed.
 serilog:
   using:
     - Serilog.Sinks.Async
@@ -54,11 +55,19 @@ serilog:
           - name: File
             args:
               path: /var/log/convy/access.log
+              rollingInterval: Day
+              fileSizeLimitBytes: 52428800
+              rollOnFileSizeLimit: true
+              retainedFileCountLimit: 14
               outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {SourceContext} {Message:lj}{NewLine}{Exception}"
           - name: File
             args:
               path: /var/log/convy/error.log
               restrictedToMinimumLevel: Warning
+              rollingInterval: Day
+              fileSizeLimitBytes: 52428800
+              rollOnFileSizeLimit: true
+              retainedFileCountLimit: 14
               outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {SourceContext} {Message:lj}{NewLine}{Exception}"
     # Seq — structured log server. DISABLED by default; uncomment this entry and the
     # `Serilog.Sinks.Seq` line under `using` above. Example docker-compose service:
@@ -275,3 +284,15 @@ serilog:
 #   max_retry_delay_sec: 300     # upper bound for exponential backoff delay
 #   poll_interval_sec: 5         # fallback scan interval for pending outbox rows
 #   retention_days: 7            # days to keep delivered/failed/cancelled outbox rows
+
+# ── Retention (background SQLite cleanup) ──────────────────────────────────
+# Periodically purges expired search cache rows, old terminal OPDS/Gallery
+# downloads, old FileEntries, and old terminal Jobs (strictly by whole GroupId,
+# only when every release in the group is completed/failed/cancelled).
+# Set any *RetentionDays to 0 to disable cleanup for that table.
+# All values are optional; the defaults are shown (hot-reloaded).
+# retention:
+#   runInterval: "06:00:00"
+#   jobsRetentionDays: 30
+#   downloadsRetentionDays: 30
+#   fileEntriesRetentionDays: 90

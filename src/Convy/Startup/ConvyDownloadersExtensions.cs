@@ -11,7 +11,6 @@ using Convy.Services.Settings;
 using Convy.Sources.Slskd;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace Convy.Startup;
@@ -38,14 +37,12 @@ public static class ConvyDownloadersExtensions
         services.AddSingleton<IDownloaderResolver, DownloaderResolver>();
 
         // slskd downloads what the slskd source extension finds; its connection is set here, for the downloader.
+        services.AddOptions<SlskdOptions>().Bind(configuration.GetSection(SlskdOptions.SectionName));
         var slskdOptions = configuration.GetSection(SlskdOptions.SectionName).Get<SlskdOptions>()
                            ?? new SlskdOptions();
-        services.AddSingleton(_ => new SlskdClient(
-            new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
-            {
-                BaseAddress = slskdOptions.IsConfigured ? new Uri(slskdOptions.Url!.TrimEnd('/') + "/api/v0/") : null,
-            },
-            slskdOptions));
+        services.AddSingleton(sp => new SlskdClient(
+            new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) }),
+            sp.GetRequiredService<IOptionsMonitor<SlskdOptions>>()));
         if (slskdOptions.IsConfigured)
         {
             services.AddSingleton<IDownloader, SlskdDownloader>();
@@ -53,6 +50,7 @@ public static class ConvyDownloadersExtensions
 
         // Books of the sources that have Convy fetch their files (the OPDS extension's catalogs): Convy's own
         // downloader, which needs downloads_path on the same filesystem as the rule paths.
+        services.AddOptions<OpdsOptions>().Bind(configuration.GetSection(OpdsOptions.SectionName));
         var opdsOptions = configuration.GetSection(OpdsOptions.SectionName).Get<OpdsOptions>() ?? new OpdsOptions();
         var opdsDownloadsPath = string.IsNullOrWhiteSpace(opdsOptions.DownloadsPath) ? null : opdsOptions.DownloadsPath.Trim();
         if (opdsDownloadsPath is not null)
@@ -60,12 +58,7 @@ public static class ConvyDownloadersExtensions
             services.AddSingleton<IOpdsDownloadStore, EfOpdsDownloadStore>();
             services.AddSingleton<OpdsDownloadQueue>();
             services.AddSingleton<OpdsDownloadRunner>();
-            services.AddSingleton<IDownloader>(sp => new OpdsDownloader(
-                opdsDownloadsPath,
-                sp.GetRequiredService<IOpdsDownloadStore>(),
-                sp.GetRequiredService<OpdsDownloadQueue>(),
-                sp.GetRequiredService<TimeProvider>(),
-                sp.GetRequiredService<ILogger<OpdsDownloader>>()));
+            services.AddSingleton<IDownloader, OpdsDownloader>();
             services.AddHostedService<OpdsDownloadWorker>();
         }
 
@@ -79,12 +72,7 @@ public static class ConvyDownloadersExtensions
             services.AddSingleton<IGalleryDownloadStore, EfGalleryDownloadStore>();
             services.AddSingleton<GalleryDownloadQueue>();
             services.AddSingleton<GalleryDownloadRunner>();
-            services.AddSingleton<IDownloader>(sp => new GalleryDownloader(
-                galleryDownloadsPath,
-                sp.GetRequiredService<IGalleryDownloadStore>(),
-                sp.GetRequiredService<GalleryDownloadQueue>(),
-                sp.GetRequiredService<TimeProvider>(),
-                sp.GetRequiredService<ILogger<GalleryDownloader>>()));
+            services.AddSingleton<IDownloader, GalleryDownloader>();
             services.AddHostedService<GalleryDownloadWorker>();
         }
 

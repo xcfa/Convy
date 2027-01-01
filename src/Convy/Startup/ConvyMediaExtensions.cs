@@ -30,8 +30,7 @@ public static class ConvyMediaExtensions
         services.AddOptions<FilesOptions>().Bind(configuration.GetSection(FilesOptions.SectionName));
         services.AddOptions<McpOptions>().Bind(configuration.GetSection(McpOptions.SectionName));
 
-        services.AddSingleton(configuration.GetSection(TorrentMetadataOptionsSection).Get<TorrentMetadataOptions>()
-                              ?? new TorrentMetadataOptions());
+        services.AddOptions<TorrentMetadataOptions>().Bind(configuration.GetSection(TorrentMetadataOptionsSection));
         services.AddSingleton<ITorrentMetadataService, TorrentMetadataService>();
 
         // The service of checks (captcha-solver): the extensions' requests hand it the bot checks they run into, and

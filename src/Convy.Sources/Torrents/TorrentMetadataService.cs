@@ -4,6 +4,7 @@ using BencodeNET.Parsing;
 using BencodeNET.Torrents;
 using BencodeTorrent = BencodeNET.Torrents.Torrent;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using MonoTorrent;
 using MonoTorrent.Client;
 
@@ -50,16 +51,29 @@ public sealed class TorrentMetadataOptions
 /// </remarks>
 public sealed class TorrentMetadataService : ITorrentMetadataService, IAsyncDisposable
 {
-    private readonly TorrentMetadataOptions _options;
+    private readonly IOptionsMonitor<TorrentMetadataOptions> _options;
     private readonly ILogger<TorrentMetadataService> _logger;
     private readonly SemaphoreSlim _engineGate = new(1, 1);
+    private readonly IDisposable? _optionsChangeRegistration;
 
     private ClientEngine? _engine;
+    private string? _engineCacheDirectory;
+    private int _engineDhtPort;
+    private int _engineStale;
+    private int _disposed;
 
-    public TorrentMetadataService(TorrentMetadataOptions options, ILogger<TorrentMetadataService> logger)
+    public TorrentMetadataService(IOptionsMonitor<TorrentMetadataOptions> options, ILogger<TorrentMetadataService> logger)
     {
         _options = options;
         _logger = logger;
+        _optionsChangeRegistration = _options.OnChange(updated =>
+        {
+            if (!string.Equals(_engineCacheDirectory, updated.CacheDirectory, StringComparison.Ordinal)
+                || _engineDhtPort != updated.DhtPort)
+            {
+                Volatile.Write(ref _engineStale, 1);
+            }
+        });
     }
 
     public TorrentMetadata Parse(byte[] torrentFile)
@@ -107,19 +121,35 @@ public sealed class TorrentMetadataService : ITorrentMetadataService, IAsyncDisp
 
     public async ValueTask DisposeAsync()
     {
-        if (_engine is { } engine)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
-            try
-            {
-                await engine.StopAllAsync().ConfigureAwait(false);
-            }
-            finally
-            {
-                engine.Dispose();
-            }
+            return;
         }
 
-        _engineGate.Dispose();
+        _optionsChangeRegistration?.Dispose();
+
+        await _engineGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var engine = _engine;
+            _engine = null;
+            if (engine is not null)
+            {
+                try
+                {
+                    await engine.StopAllAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    engine.Dispose();
+                }
+            }
+        }
+        finally
+        {
+            _engineGate.Release();
+            _engineGate.Dispose();
+        }
     }
 
     /// <summary>
@@ -149,7 +179,13 @@ public sealed class TorrentMetadataService : ITorrentMetadataService, IAsyncDisp
 
     private async Task<ClientEngine> GetEngineAsync(CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _engine) is { } existing)
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        var current = _options.CurrentValue;
+        if (Volatile.Read(ref _engine) is { } existing
+            && Volatile.Read(ref _engineStale) == 0
+            && string.Equals(_engineCacheDirectory, current.CacheDirectory, StringComparison.Ordinal)
+            && _engineDhtPort == current.DhtPort)
         {
             return existing;
         }
@@ -157,12 +193,31 @@ public sealed class TorrentMetadataService : ITorrentMetadataService, IAsyncDisp
         await _engineGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_engine is not null)
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            current = _options.CurrentValue;
+            if (_engine is not null
+                && string.Equals(_engineCacheDirectory, current.CacheDirectory, StringComparison.Ordinal)
+                && _engineDhtPort == current.DhtPort)
             {
+                Volatile.Write(ref _engineStale, 0);
                 return _engine;
             }
 
-            Directory.CreateDirectory(_options.CacheDirectory);
+            if (_engine is { } oldEngine)
+            {
+                _engine = null;
+                try
+                {
+                    await oldEngine.StopAllAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    oldEngine.Dispose();
+                }
+            }
+
+            Directory.CreateDirectory(current.CacheDirectory);
 
             var settings = new EngineSettingsBuilder
             {
@@ -170,14 +225,18 @@ public sealed class TorrentMetadataService : ITorrentMetadataService, IAsyncDisp
                 AutoSaveLoadDhtCache = true,
                 AutoSaveLoadFastResume = false,
                 AutoSaveLoadMagnetLinkMetadata = false,
-                CacheDirectory = _options.CacheDirectory,
-                DhtEndPoint = new IPEndPoint(IPAddress.Any, _options.DhtPort),
+                CacheDirectory = current.CacheDirectory,
+                DhtEndPoint = new IPEndPoint(IPAddress.Any, current.DhtPort),
                 ListenEndPoints = new Dictionary<string, IPEndPoint>(),
             }.ToSettings();
 
-            _engine = new ClientEngine(settings);
-            _logger.LogInformation("Torrent metadata client started (DHT port {Port}).", _options.DhtPort == 0 ? "auto" : _options.DhtPort.ToString());
-            return _engine;
+            var created = new ClientEngine(settings);
+            _engineCacheDirectory = current.CacheDirectory;
+            _engineDhtPort = current.DhtPort;
+            Volatile.Write(ref _engineStale, 0);
+            Volatile.Write(ref _engine, created);
+            _logger.LogInformation("Torrent metadata client started (DHT port {Port}).", current.DhtPort == 0 ? "auto" : current.DhtPort.ToString());
+            return created;
         }
         finally
         {

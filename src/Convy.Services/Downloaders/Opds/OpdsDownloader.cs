@@ -2,6 +2,7 @@ using Convy.Services.Diagnostics;
 using Convy.Services.Downloads;
 using Convy.Sources;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace Convy.Services.Downloaders.Opds;
 
@@ -13,16 +14,16 @@ namespace Convy.Services.Downloaders.Opds;
 /// </summary>
 public sealed class OpdsDownloader : IDownloader
 {
-    private readonly string _downloadsPath;
+    private readonly IOptionsMonitor<OpdsOptions> _options;
     private readonly IOpdsDownloadStore _store;
     private readonly OpdsDownloadQueue _queue;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<OpdsDownloader> _logger;
 
     public OpdsDownloader(
-        string downloadsPath, IOpdsDownloadStore store, OpdsDownloadQueue queue, TimeProvider timeProvider, ILogger<OpdsDownloader> logger)
+        IOptionsMonitor<OpdsOptions> options, IOpdsDownloadStore store, OpdsDownloadQueue queue, TimeProvider timeProvider, ILogger<OpdsDownloader> logger)
     {
-        _downloadsPath = downloadsPath;
+        _options = options;
         _store = store;
         _queue = queue;
         _timeProvider = timeProvider;
@@ -44,7 +45,8 @@ public sealed class OpdsDownloader : IDownloader
             return itemRef;
         }
 
-        var savePath = Path.Combine(_downloadsPath, book.CatalogId, book.BookKey);
+        var downloadsPath = GetRequiredDownloadsPath();
+        var savePath = Path.Combine(downloadsPath, book.CatalogId, book.BookKey);
 
         // Without a selection: the best ranked format (or the only one there is), with fallback.
         var best = book.Files.Where(f => f.Preference is not null).MinBy(f => f.Preference) ?? book.Files.FirstOrDefault();
@@ -136,12 +138,26 @@ public sealed class OpdsDownloader : IDownloader
     /// <remarks>The directory belongs to Convy, so it is created when missing (the storage check asks before the first download).</remarks>
     public Task<IReadOnlyList<string>> GetDownloadDirectoriesAsync(CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(_downloadsPath);
-        return Task.FromResult<IReadOnlyList<string>>([_downloadsPath]);
+        var downloadsPath = TryGetDownloadsPath();
+        if (downloadsPath is null)
+        {
+            return Task.FromResult<IReadOnlyList<string>>([]);
+        }
+
+        Directory.CreateDirectory(downloadsPath);
+        return Task.FromResult<IReadOnlyList<string>>([downloadsPath]);
     }
 
     public Task<string?> GetDownloadDirectoryAsync(AddOptions options, CancellationToken cancellationToken) =>
-        Task.FromResult<string?>(_downloadsPath);
+        Task.FromResult(TryGetDownloadsPath());
+
+    private string? TryGetDownloadsPath() =>
+        string.IsNullOrWhiteSpace(_options.CurrentValue.DownloadsPath)
+            ? null
+            : _options.CurrentValue.DownloadsPath.Trim();
+
+    private string GetRequiredDownloadsPath() =>
+        TryGetDownloadsPath() ?? throw new InvalidOperationException("opds.downloads_path is not configured.");
 
     private DownloadItem ToItem(OpdsDownload download)
     {
