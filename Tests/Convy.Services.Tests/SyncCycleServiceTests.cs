@@ -742,4 +742,69 @@ public sealed class SyncCycleServiceTests : IDisposable
 
         Assert.Empty(_webhooks.Batches);
     }
+
+    [Fact]
+    public async Task JobMetadataAndSourceIdDrivePlacementRule()
+    {
+        _rules.Yaml = """
+            rules:
+              - name: color-manga
+                condition: "SourceId == \"e-hentai\" && Tags.Contains(\"full color\") && Language == \"en\" && Meta.scanGroup.Matches(\"Team\\s+\\w+\")"
+                path: /data/media/manga/color
+              - name: other-manga
+                condition: "Provider == gallery"
+                path: /data/media/manga/other
+            """;
+
+        var gallery = new FakeDownloader(DownloadProviders.Gallery, Convy.Sources.Protocol.Gallery) { DownloadDirectory = "/data/gallery" };
+        var resolver = new DownloaderResolver([gallery]);
+        var cycle = new SyncCycleService(
+            resolver, _db, _rules,
+            new DownloadStateTracker(new EfDownloadStateStore(_db)),
+            new FileLinkingService(_fs, NullLogger<FileLinkingService>.Instance),
+            _webhooks, _jobs, new JobTransitions(_jobs, _events), new StaticOptions<JobOptions>(_jobOptions),
+            _fs,
+            new StorageLayoutValidator(resolver, _fs, _storage, new StaticOptions<JobOptions>(_jobOptions), _time, NullLogger<StorageLayoutValidator>.Instance),
+            _syncStatus, _time, NullLogger<SyncCycleService>.Instance);
+
+        _fs.AddFile("/data/gallery/One/One.cbz");
+        gallery.Items["g1"] = new DownloadItem
+        {
+            Provider = DownloadProviders.Gallery,
+            ItemRef = "g1",
+            Name = "One",
+            SavePath = "/data/gallery",
+            State = DownloadState.Completed,
+            Files = [FakeDownloader.Done("One/One.cbz")],
+            Properties = new Dictionary<string, object?> { ["Name"] = "One" },
+        };
+
+        var job = await _jobs.CreateAsync(new JobRecord
+        {
+            Id = 0,
+            Provider = DownloadProviders.Gallery,
+            ItemRef = "g1",
+            Category = "manga",
+            ClientCategory = "Manga",
+            Title = "One",
+            SourceId = "e-hentai",
+            Metadata = new Dictionary<string, string>
+            {
+                ["tags"] = "female:glasses, full color",
+                ["language"] = "en",
+                ["scanGroup"] = "Team Alpha",
+            },
+            Status = JobStatus.Queued,
+            LastProgressAt = _time.Now,
+            CreatedAt = _time.Now,
+            UpdatedAt = _time.Now,
+        }, CancellationToken.None);
+
+        await cycle.RunAsync(CancellationToken.None);
+
+        Assert.Equal(["/data/media/manga/color/One/One.cbz"], LinkedDestinations());
+        var done = await Reload(job);
+        Assert.Equal(JobStatus.Completed, done.Status);
+        Assert.Equal("color-manga", done.Rule);
+    }
 }

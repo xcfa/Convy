@@ -170,7 +170,10 @@ public sealed class ExtensionSource : ExtensionUnit, IGallerySource, IGalleryBro
             throw new Api.SourceException($"There is no release at {url}.");
         }
 
-        return new GalleryPayload(Id, contentId, ReleaseTitle(metadata), metadata.PageCount, metadata.Url.AbsoluteUri);
+        var properties = metadata.Properties is { Count: > 0 }
+            ? new Dictionary<string, string>(metadata.Properties, StringComparer.Ordinal)
+            : null;
+        return new GalleryPayload(Id, contentId, ReleaseTitle(metadata), metadata.PageCount, metadata.Url.AbsoluteUri, properties);
     }, cancellationToken);
 
     public Task<IReadOnlyList<GalleryPage>> GetPagesAsync(string contentId, CancellationToken cancellationToken) => CallAsync<IReadOnlyList<GalleryPage>>(async (context, ct) =>

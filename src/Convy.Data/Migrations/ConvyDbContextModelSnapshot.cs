@@ -225,6 +225,9 @@ namespace Convy.Data.Migrations
                     b.Property<DateTimeOffset>("LastProgressAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("MetadataJson")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("OriginQuery")
                         .HasMaxLength(1024)
                         .HasColumnType("TEXT");
@@ -393,6 +396,9 @@ namespace Convy.Data.Migrations
 
                     b.Property<string>("MatchedQueriesJson")
                         .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PropertiesJson")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Protocol")

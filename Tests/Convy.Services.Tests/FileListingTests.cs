@@ -159,29 +159,48 @@ public sealed class FileListingServiceTests : IDisposable
     {
         _source.Listing = new FileListing([new("a.mkv", 1)], [1, 2, 3]);
         var id = await CacheResult();
+        var reported = new List<OperationProgress>();
+        var progress = new SyncProgress<OperationProgress>(reported.Add);
 
-        var first = await _service.ListAsync(id, null, null, null, CancellationToken.None);
-        var second = await _service.ListAsync(id, null, null, null, CancellationToken.None);
+        var first = await _service.ListAsync(id, null, null, null, progress, CancellationToken.None);
+        var second = await _service.ListAsync(id, null, null, null, progress, CancellationToken.None);
 
         Assert.Equal("a.mkv", Assert.Single(first.Entries!).Path);
         Assert.Equal(first.Entries, second.Entries);
         Assert.Equal(1, _source.ListingCalls);
         Assert.Equal([1, 2, 3], (await _cache.GetListingAsync(id, CancellationToken.None))!.TorrentFile);
+        Assert.True(reported.Count >= 3); // start + completion on fetch, plus cache hit
     }
 
     [Fact]
-    public async Task SlowSourceReportsTimeoutWithoutCaching()
+    public async Task SlowSourceReportsTimeoutAndHeartbeatProgressWithoutCaching()
     {
         _source.HangOnListing = true;
+        _service.ProgressHeartbeatInterval = TimeSpan.FromMilliseconds(150);
         var id = await CacheResult();
+        var reported = new List<OperationProgress>();
 
-        var response = await _service.ListAsync(id, null, null, null, CancellationToken.None);
+        var response = await _service.ListAsync(id, null, null, null, new SyncProgress<OperationProgress>(reported.Add), CancellationToken.None);
 
         Assert.Equal("timeout", response.Status);
         Assert.Null(await _cache.GetListingAsync(id, CancellationToken.None));
+        Assert.True(reported.Count >= 3); // start + at least one heartbeat + timeout completion
     }
 
     [Fact]
-    public async Task UnknownResultIsAnError() =>
-        await Assert.ThrowsAsync<ConvyRequestException>(() => _service.ListAsync("r_nope", null, null, null, CancellationToken.None));
+    public async Task UnknownResultAndSourceErrorsCarryErrorCodes()
+    {
+        var unknown = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.ListAsync("r_nope", null, null, null, cancellationToken: CancellationToken.None));
+        Assert.Equal(ConvyErrorCode.Expired, unknown.Code);
+
+        _source.Failure = new SourceException(SourceErrorKind.AuthFailed, "tracker auth failed");
+        var id = await CacheResult();
+        var failed = await Assert.ThrowsAsync<ConvyRequestException>(() => _service.ListAsync(id, null, null, null, cancellationToken: CancellationToken.None));
+        Assert.Equal(ConvyErrorCode.SourceError, failed.Code);
+    }
+
+    private sealed class SyncProgress<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
+    }
 }

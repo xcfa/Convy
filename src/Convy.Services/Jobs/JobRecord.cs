@@ -44,6 +44,9 @@ public sealed record JobRecord
     /// <summary>The query variant that found the release.</summary>
     public string? OriginQuery { get; init; }
 
+    /// <summary>Source metadata carried from the release for routing rules; <c>null</c> when none.</summary>
+    public IReadOnlyDictionary<string, string>? Metadata { get; init; }
+
     /// <summary>Where the release comes from, or <c>null</c> when nothing is known.</summary>
     public JobOrigin? Origin => JobOrigin.From(SourceId, OriginUrl, OriginQuery);
 
@@ -151,5 +154,12 @@ public sealed class JobOptions
     [ConfigurationKeyName("processing_path")]
     public string? ProcessingPath { get; set; }
 
+    /// <summary>Per-call timeout when querying a downloader for a job's live state.</summary>
+    [ConfigurationKeyName("downloader_query_timeout_sec")]
+    public double DownloaderQueryTimeoutSeconds { get; set; } = 5;
+
     public TimeSpan StalledAfter => TimeSpan.FromMinutes(StalledAfterMinutes);
+
+    public TimeSpan DownloaderQueryTimeout =>
+        TimeSpan.FromSeconds(DownloaderQueryTimeoutSeconds > 0 ? DownloaderQueryTimeoutSeconds : 5);
 }

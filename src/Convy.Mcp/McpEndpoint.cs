@@ -1,7 +1,9 @@
 using Convy.Services.Security;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using ModelContextProtocol.Extensions.Tasks;
 
 namespace Convy.Mcp;
 
@@ -11,14 +13,33 @@ public static class McpEndpoint
     /// <summary>Route of the MCP endpoint.</summary>
     public const string Path = "/mcp";
 
-    /// <summary>Adds the MCP server (streamable HTTP, stateless) with Convy's tools.</summary>
-    public static IServiceCollection AddConvyMcp(this IServiceCollection services)
+    /// <summary>
+    /// Adds the MCP server (streamable HTTP, stateless) with Convy's tools, resources,
+    /// prompts, and experimental MCP Tasks backed by a singleton <see cref="InMemoryMcpTaskStore"/>.
+    /// </summary>
+    public static IServiceCollection AddConvyMcp(this IServiceCollection services, IConfiguration configuration)
     {
+        var mcpOptions = configuration.GetSection(McpOptions.SectionName).Get<McpOptions>() ?? new McpOptions();
+
         services.AddSingleton<ToolRunner>();
-        services
+        var mcp = services
             .AddMcpServer(options => options.ServerInfo = new() { Name = "convy", Version = "1.0" })
             .WithHttpTransport(options => options.Stateless = true)
-            .WithTools<ConvyMcpTools>();
+            .WithTools<ConvyMcpTools>()
+            .WithResources<ConvyMcpResources>()
+            .WithPrompts<ConvyMcpPrompts>();
+
+#pragma warning disable MCPEXP001
+        var taskStore = new InMemoryMcpTaskStore
+        {
+            DefaultTimeToLive = mcpOptions.TaskTtlMinutes > 0
+                ? TimeSpan.FromMinutes(mcpOptions.TaskTtlMinutes)
+                : null,
+            DefaultPollIntervalMs = Math.Max(100, mcpOptions.TaskPollIntervalMs),
+        };
+        services.AddSingleton<IMcpTaskStore>(taskStore);
+        mcp.WithTasks(taskStore);
+#pragma warning restore MCPEXP001
 
         return services;
     }

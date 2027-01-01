@@ -356,7 +356,7 @@ public class SourceHealthMonitorTests
             time,
             NullLogger<SearchService>.Instance);
 
-        await service.StartAsync("music", ["q"], null, CancellationToken.None);
+        await service.StartAsync("music", ["q"], null, cancellationToken: CancellationToken.None);
 
         var sourceError = Assert.Single(queue.Events);
         Assert.Equal("auth_failed", sourceError.Payload["status"]);

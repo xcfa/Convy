@@ -232,4 +232,37 @@ public class ConvyMappingsTests
     {
         Assert.Throws<FilterParseException>(() => ConvyMappings.ParseYaml("rules: [ unclosed"));
     }
+
+    [Fact]
+    public void RuleReferencingMissingMetaPropertyIsSkippedAsAWhole()
+    {
+        var mappings = ConvyMappings.ParseYaml(
+            """
+            rules:
+              - name: non-jp
+                condition: "!Meta.language == \"jp\""
+                path: /data/media/non-jp
+              - name: en-or-gallery
+                condition: "Meta.customTag.Contains(\"special\") || Provider == gallery"
+                path: /data/media/special
+              - name: fallback
+                condition: "Provider == gallery"
+                path: /data/media/gallery
+            """);
+
+        var itemWithoutMeta = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Provider"] = "gallery",
+        };
+
+        Assert.Equal("fallback", mappings.ResolveRule(itemWithoutMeta)?.Name);
+
+        var itemWithMeta = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Provider"] = "gallery",
+            ["Meta.language"] = "en",
+        };
+
+        Assert.Equal("non-jp", mappings.ResolveRule(itemWithMeta)?.Name);
+    }
 }

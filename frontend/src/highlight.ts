@@ -23,6 +23,7 @@ export interface Token {
 
 const comparators = ["==", "!=", ">=", "<=", ">", "<"];
 const operators = ["&&", "||", ...comparators, "!"];
+const methods = new Set(["Contains", "StartsWith", "EndsWith", "Matches"]);
 
 /**
  * Tokens of a condition such as `Category == Music && !Tags.Contains(skip)`. With
@@ -89,14 +90,17 @@ export function highlightCondition(text: string, escapedQuotes = false): Token[]
     if (word) {
       const value = word[0];
       const after = text.slice(i + value.length).trimStart();
+      const afterDot = tokens.at(-1)?.text === ".";
       const kind: TokenKind =
         value === "true" || value === "false"
           ? "bool"
-          : value === "Contains" && tokens.at(-1)?.text === "."
+          : afterDot && methods.has(value) && after.startsWith("(")
             ? "func"
-            : after.startsWith(".") || comparators.some((c) => after.startsWith(c))
+            : afterDot && tokens.at(-2)?.kind === "prop"
               ? "prop"
-              : "value";
+              : after.startsWith(".") || comparators.some((c) => after.startsWith(c))
+                ? "prop"
+                : "value";
       push(kind, value);
       i += value.length;
       continue;

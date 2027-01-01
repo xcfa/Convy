@@ -155,6 +155,7 @@ public sealed class GalleryApiService
                 FileCount = 1,
                 SourceId = source.Id,
                 OriginUrl = gallery.InfoUrl,
+                Metadata = gallery.Metadata,
             }, cancellationToken).ConfigureAwait(false);
             return await GetJobAsync(started.Job.JobId, cancellationToken).ConfigureAwait(false)
                    ?? throw new ApiException(500, "The job was started but cannot be read back.");
