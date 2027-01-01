@@ -807,4 +807,172 @@ public sealed class SyncCycleServiceTests : IDisposable
         Assert.Equal(JobStatus.Completed, done.Status);
         Assert.Equal("color-manga", done.Rule);
     }
+
+    [Fact]
+    public async Task GetPlacementJobsExcludesTerminalJobsAndLatestLookupIncludesThem()
+    {
+        var queued = await AddJob("h-queued", "Movies", null, JobStatus.Queued);
+        var downloading = await AddJob("h-dl", "Movies", null, JobStatus.Downloading);
+        var stalled = await AddJob("h-stalled", "Movies", null, JobStatus.Stalled);
+        var placing = await AddJob("h-placing", "Movies", null, JobStatus.Placing);
+        var completed = await AddJob("h-done", "Movies", null, JobStatus.Completed);
+        var failed = await AddJob("h-fail", "Movies", null, JobStatus.Failed);
+        _ = await AddJob("h-cancel", "Movies", null, JobStatus.Cancelled);
+
+        var placement = await _jobs.GetPlacementJobsAsync(DownloadProviders.QBittorrent, CancellationToken.None);
+        Assert.Equal(
+            [queued.Id, downloading.Id, stalled.Id, placing.Id],
+            placement.Select(j => j.Id));
+
+        var latest = await _jobs.GetLatestByItemRefsAsync(
+            DownloadProviders.QBittorrent,
+            ["h-done", "h-fail", "h-cancel", "h-missing"],
+            CancellationToken.None);
+
+        Assert.Equal(2, latest.Count);
+        Assert.Equal(completed.Id, latest["h-done"].Id);
+        Assert.Equal(failed.Id, latest["h-fail"].Id);
+        Assert.False(latest.ContainsKey("h-cancel"));
+    }
+
+    [Fact]
+    public async Task ReEmittedCompletedJobIsConfirmedWithoutMutatingOrFailing()
+    {
+        var initialTime = _time.Now;
+        var job = await _jobs.CreateAsync(new JobRecord
+        {
+            Id = 0,
+            Provider = DownloadProviders.QBittorrent,
+            ItemRef = "done-1",
+            Category = "movies",
+            ClientCategory = "Movies",
+            Title = "Already Placed",
+            Status = JobStatus.Completed,
+            Rule = "movies",
+            TargetPath = "/data/media/movies/Already",
+            PlacedFiles = ["movie.mkv"],
+            LastProgressAt = initialTime,
+            CreatedAt = initialTime,
+            UpdatedAt = initialTime,
+            CompletedAt = initialTime,
+        }, CancellationToken.None);
+
+        // Source file is gone from disk (e.g., already moved/deleted after placement).
+        // If ProcessJobAsync ran placement again it would fail or mutate the job.
+        _downloader.Items["done-1"] = FakeDownloader.Item(
+            "done-1", DownloadState.Completed, category: "Movies", files: [FakeDownloader.Done("movie.mkv")]);
+
+        _time.Now += TimeSpan.FromMinutes(10);
+        await Run();
+
+        var after = await Reload(job);
+        Assert.Equal(JobStatus.Completed, after.Status);
+        Assert.Equal(initialTime, after.UpdatedAt);
+        Assert.Equal("/data/media/movies/Already", after.TargetPath);
+        Assert.Equal(["movie.mkv"], after.PlacedFiles);
+        Assert.Equal(0, after.PlacementAttempts);
+        Assert.Empty(_events.Changes);
+        Assert.Empty(_fs.Links);
+    }
+
+    [Fact]
+    public async Task ReEmittedFailedJobAfterRestartOrRulesReloadIsNotTreatedAsManual()
+    {
+        var job = await AddJob("fail-1", "Movies", null, JobStatus.Failed);
+        AddCompletedItem("fail-1", "Movies", "movie.mkv");
+
+        await Run();
+
+        Assert.Empty(_fs.Links);
+        Assert.Equal(JobStatus.Failed, (await Reload(job)).Status);
+
+        // Rules reload clears tracker's skipped set; targeted terminal lookup must still block manual fallback.
+        _rules.Yaml = """
+            rules:
+              - name: movies-v2
+                condition: "Category == Movies"
+                path: /data/media/movies-v2
+            """;
+        await Run();
+
+        Assert.Empty(_fs.Links);
+        Assert.Equal(JobStatus.Failed, (await Reload(job)).Status);
+    }
+
+    [Fact]
+    public async Task ManualDownloadExceedingMaxPlacementAttemptsViaRetryIsMarkedSkipped()
+    {
+        // Source file missing on disk -> ProcessManualAsync returns Retry each cycle.
+        _downloader.Items["m1"] = FakeDownloader.Item(
+            "m1", DownloadState.Completed, category: "Movies", files: [FakeDownloader.Done("missing.mkv")]);
+
+        // MaxPlacementAttempts is 3.
+        await Run();
+        await Run();
+        await Run();
+
+        Assert.Empty(_fs.Links);
+
+        // Even after the source file appears on disk, item was marked skipped after 3 attempts.
+        _fs.AddFile("/data/downloads/missing.mkv");
+        await Run();
+        Assert.Empty(_fs.Links);
+
+        // Rules reload clears skipped and manual attempt counters, allowing placement to succeed.
+        _rules.Yaml = """
+            rules:
+              - name: movies-reloaded
+                condition: "Category == Movies"
+                path: /data/media/movies
+            """;
+        await Run();
+        Assert.Equal(["/data/media/movies/missing.mkv"], LinkedDestinations());
+    }
+
+    [Fact]
+    public async Task ManualDownloadExceedingMaxPlacementAttemptsViaExceptionIsMarkedSkipped()
+    {
+        var throwing = new ThrowingGetItemDownloader(
+            FakeDownloader.Item("m-err", DownloadState.Completed, category: "Movies", files: [FakeDownloader.Done("a.mkv")]));
+        var resolver = new DownloaderResolver([throwing]);
+        var cycle = new SyncCycleService(
+            resolver, _db, _rules,
+            new DownloadStateTracker(new EfDownloadStateStore(_db)),
+            new FileLinkingService(_fs, NullLogger<FileLinkingService>.Instance),
+            _webhooks, _jobs, new JobTransitions(_jobs, _events), new StaticOptions<JobOptions>(_jobOptions),
+            _fs,
+            new StorageLayoutValidator(resolver, _fs, _storage, new StaticOptions<JobOptions>(_jobOptions), _time, NullLogger<StorageLayoutValidator>.Instance),
+            _syncStatus, _time, NullLogger<SyncCycleService>.Instance);
+
+        await cycle.RunAsync(CancellationToken.None);
+        await cycle.RunAsync(CancellationToken.None);
+        await cycle.RunAsync(CancellationToken.None);
+        Assert.Equal(3, throwing.GetItemCalls);
+
+        // Fourth cycle: marked skipped after reaching MaxPlacementAttempts = 3, so no longer queried.
+        await cycle.RunAsync(CancellationToken.None);
+        Assert.Equal(3, throwing.GetItemCalls);
+    }
+
+    private sealed class ThrowingGetItemDownloader(DownloadItem item) : IDownloader
+    {
+        public int GetItemCalls { get; private set; }
+        public string Provider => item.Provider;
+        public Convy.Sources.Protocol Protocol => Convy.Sources.Protocol.Torrent;
+        public string GetItemRef(Convy.Sources.DownloadPayload payload) => item.ItemRef;
+        public Task<IReadOnlyList<DownloadItem>> GetItemsAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<DownloadItem>>([item]);
+        public Task<DownloadItem?> GetItemAsync(string itemRef, CancellationToken ct)
+        {
+            GetItemCalls++;
+            throw new IOException("transient downloader failure");
+        }
+        public Task<string> AddAsync(Convy.Sources.DownloadPayload payload, FileSelection selection, AddOptions options, CancellationToken ct) =>
+            Task.FromResult(item.ItemRef);
+        public Task CancelAsync(string itemRef, CancellationToken ct) => Task.CompletedTask;
+        public Task<string?> GetDownloadDirectoryAsync(AddOptions options, CancellationToken ct) =>
+            Task.FromResult<string?>("/data/downloads");
+        public Task<IReadOnlyList<string>> GetDownloadDirectoriesAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<string>>(["/data/downloads"]);
+    }
 }

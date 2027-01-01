@@ -101,7 +101,7 @@ public static class WebhookEvents
     /// <summary>On every job status change (one request per change).</summary>
     public const string JobStatus = "job_status";
 
-    /// <summary>When a source turns <c>auth_failed</c> or <c>error</c>.</summary>
+    /// <summary>When a source turns <c>auth_failed</c>, <c>challenge</c>, or <c>error</c>.</summary>
     public const string SourceError = "source_error";
 
     /// <summary>Whether <paramref name="webhook"/> receives events named <paramref name="eventName"/>.</summary>

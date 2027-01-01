@@ -18,5 +18,8 @@ namespace Convy.Infrastructure.Helpers
 
             NativeLink.CreateHardLink(source, destination);
         }
+
+        public bool IsSameFile(string source, string destination) =>
+            NativeLink.IsSameFile(source, destination);
     }
 }

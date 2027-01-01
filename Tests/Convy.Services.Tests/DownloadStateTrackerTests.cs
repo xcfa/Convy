@@ -198,14 +198,16 @@ public class DownloadStateTrackerTests
     }
 
     [Fact]
-    public async Task ItemRemovedWhileDownIsPrunedOnFirstApply()
+    public async Task ItemRemovedWhileDownIsPrunedAfterTwoConsecutiveEmptyApplies()
     {
         var store = new FakeStore();
         store.Seed("gone", downloaded: true, size: 1);
 
         var tracker = new DownloadStateTracker(store);
         await Apply(tracker);
+        Assert.True(store.Has("gone"));
 
+        await Apply(tracker);
         Assert.False(store.Has("gone"));
     }
 
@@ -219,10 +221,53 @@ public class DownloadStateTrackerTests
         await Confirm(tracker, "h1");
 
         await Apply(tracker);
+        await Apply(tracker);
 
         // Re-added later -> forgotten, so it emits again.
         var changes = await Apply(tracker, Item("h1", true, 100));
         Assert.Equal("h1", Assert.Single(changes));
+    }
+
+    [Fact]
+    public async Task SingleTransientEmptyResponsePreservesBaselineAndStore()
+    {
+        var store = new FakeStore();
+        var tracker = new DownloadStateTracker(store);
+
+        await Apply(tracker, Item("h1", true, 100));
+        await Confirm(tracker, "h1");
+
+        // Single empty response is treated as transient: baseline and DB rows stay intact.
+        Assert.Empty(await Apply(tracker));
+        Assert.True(store.Has("h1"));
+
+        // Item reappears unchanged -> no spurious re-emit.
+        Assert.Empty(await Apply(tracker, Item("h1", true, 100)));
+    }
+
+    [Fact]
+    public async Task NonEmptyResponseBetweenEmptyResponsesResetsCounter()
+    {
+        var store = new FakeStore();
+        var tracker = new DownloadStateTracker(store);
+
+        await Apply(tracker, Item("h1", true, 100));
+        await Confirm(tracker, "h1");
+
+        // First empty response -> ignored.
+        Assert.Empty(await Apply(tracker));
+        Assert.True(store.Has("h1"));
+
+        // Non-empty response resets the consecutive-empty counter.
+        Assert.Empty(await Apply(tracker, Item("h1", true, 100)));
+
+        // Another single empty response -> still ignored.
+        Assert.Empty(await Apply(tracker));
+        Assert.True(store.Has("h1"));
+
+        // Second consecutive empty response -> pruned.
+        Assert.Empty(await Apply(tracker));
+        Assert.False(store.Has("h1"));
     }
 
     [Fact]

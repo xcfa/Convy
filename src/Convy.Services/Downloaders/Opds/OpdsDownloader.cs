@@ -38,6 +38,12 @@ public sealed class OpdsDownloader : IDownloader
         var book = Book(payload);
         var itemRef = GetItemRef(book);
         var existing = await _store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
+        if (existing is { IsActive: true })
+        {
+            _logger.LogInformation("{Folder} is already being downloaded.", book.Folder);
+            return itemRef;
+        }
+
         var savePath = Path.Combine(_downloadsPath, book.CatalogId, book.BookKey);
 
         // Without a selection: the best ranked format (or the only one there is), with fallback.

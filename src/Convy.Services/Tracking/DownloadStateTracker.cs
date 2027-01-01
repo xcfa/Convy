@@ -23,11 +23,14 @@ namespace Convy.Services.Tracking
     /// </summary>
     public sealed class DownloadStateTracker : IDownloadStateTracker
     {
+        private const int EmptyResponsesBeforePrune = 2;
+
         private readonly IDownloadStateStore _store;
         private readonly SemaphoreSlim _sync = new(1, 1);
 
         private readonly Dictionary<Key, Snapshot> _observed = new();
         private readonly Dictionary<Key, Snapshot> _skipped = new();
+        private readonly Dictionary<string, int> _consecutiveEmpty = new(StringComparer.Ordinal);
 
         private Dictionary<Key, Snapshot>? _processed;
 
@@ -41,6 +44,30 @@ namespace Convy.Services.Tracking
             try
             {
                 await EnsureLoadedAsync(cancellationToken).ConfigureAwait(false);
+
+                // Guard against a single transient empty response wiping the provider's baseline:
+                // only prune when the downloader reports an empty list twice in a row.
+                if (items.Count == 0)
+                {
+                    if (!_observed.Keys.Any(k => k.Provider == provider))
+                    {
+                        _consecutiveEmpty.Remove(provider);
+                        return [];
+                    }
+
+                    var emptyCount = _consecutiveEmpty.GetValueOrDefault(provider) + 1;
+                    if (emptyCount < EmptyResponsesBeforePrune)
+                    {
+                        _consecutiveEmpty[provider] = emptyCount;
+                        return [];
+                    }
+
+                    _consecutiveEmpty.Remove(provider);
+                }
+                else
+                {
+                    _consecutiveEmpty.Remove(provider);
+                }
 
                 var present = new HashSet<Key>();
                 foreach (var item in items)

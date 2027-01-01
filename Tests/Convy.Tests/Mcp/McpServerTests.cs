@@ -685,4 +685,19 @@ public sealed class McpServerTests : IAsyncLifetime
         public long? GetAvailableFreeSpace(string path) => 100L * 1024 * 1024 * 1024;
         public bool DirectoryExists(string path) => true;
     }
+
+    [Fact]
+    public void SearchToolDescriptionDocumentsChallengeAndProperties()
+    {
+        var method = typeof(ConvyMcpTools).GetMethod(nameof(ConvyMcpTools.Search));
+        Assert.NotNull(method);
+        var description = method!
+            .GetCustomAttributes(typeof(System.ComponentModel.DescriptionAttribute), inherit: false)
+            .OfType<System.ComponentModel.DescriptionAttribute>()
+            .Single()
+            .Description;
+
+        Assert.Contains("challenge", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("properties", description, StringComparison.OrdinalIgnoreCase);
+    }
 }

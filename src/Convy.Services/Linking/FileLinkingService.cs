@@ -58,11 +58,24 @@ namespace Convy.Services.Linking
                 var source = Path.Combine(savePath, name);
 
                 // Already on disk but not recorded (e.g. a crash between linking and
-                // saving). Record it instead of re-linking, which would fail with EEXIST.
+                // saving). Record it only when destination refers to the same file as source;
+                // otherwise leave it unrecorded and mark the outcome incomplete.
                 if (_linker.Exists(dest))
                 {
-                    _logger.LogWarning("Destination already exists, recording without linking: {Destination}", dest);
-                    newlyLinked.Add(name);
+                    if (_linker.IsSameFile(source, dest))
+                    {
+                        _logger.LogWarning("Destination already exists, recording without linking: {Destination}", dest);
+                        newlyLinked.Add(name);
+                    }
+                    else
+                    {
+                        _logger.LogError(
+                            "Destination collision for {Source} -> {Destination}: existing file does not match source.",
+                            source, dest);
+                        errors.Add($"Destination already exists and does not match source '{source}': '{dest}'.");
+                        allLinked = false;
+                    }
+
                     continue;
                 }
 

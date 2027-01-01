@@ -59,6 +59,7 @@ internal sealed class FakeFileSystem : IFileSystemInspector, IFileLinker
     public Dictionary<string, string> Mounts { get; } = new(StringComparer.Ordinal);
     public List<(string Source, string Destination)> Links { get; } = [];
     public HashSet<string> FailingSources { get; } = new(StringComparer.Ordinal);
+    public HashSet<(string Source, string Destination)> DifferentFiles { get; } = [];
     public long? FreeSpace { get; set; }
 
     /// <summary>Symbolic links: path prefix -> real path.</summary>
@@ -103,6 +104,13 @@ internal sealed class FakeFileSystem : IFileSystemInspector, IFileLinker
 
         Links.Add((Norm(source), Norm(destination)));
         Files.Add(Norm(destination));
+    }
+
+    public bool IsSameFile(string source, string destination)
+    {
+        var s = Norm(source);
+        var d = Norm(destination);
+        return Files.Contains(s) && Files.Contains(d) && !DifferentFiles.Contains((s, d));
     }
 
     /// <summary>Normalises Windows test-run separators so expectations can use '/'.</summary>

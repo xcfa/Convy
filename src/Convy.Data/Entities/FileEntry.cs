@@ -5,6 +5,8 @@ using Microsoft.EntityFrameworkCore;
 namespace Convy.Data.Entities
 {
 	[PrimaryKey(nameof(Provider), nameof(InfoHash), nameof(FilePath), nameof(TargetPath))]
+	[Index(nameof(InfoHash), nameof(LinkedDate))]
+	[Index(nameof(LinkedDate))]
 	public class FileEntry
 	{
 		/// <summary>Downloader that owns the item (<c>qbittorrent</c>, <c>slskd</c>).</summary>

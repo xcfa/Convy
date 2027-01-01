@@ -20,7 +20,7 @@ public sealed class FileEntryQueryService : IFileEntryQueryService
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        var query = db.FileEntries.AsQueryable();
+        var query = db.FileEntries.AsNoTracking();
 
         if (!string.IsNullOrEmpty(filter.InfoHash))
         {
@@ -37,28 +37,10 @@ public sealed class FileEntryQueryService : IFileEntryQueryService
             query = query.Where(e => e.FilePath.Contains(filter.Path) || e.TargetPath.Contains(filter.Path));
         }
 
-        if (filter.Date.HasValue)
-        {
-            var day = filter.Date.Value.Date;
-            var nextDay = day.AddDays(1);
-            query = query.Where(e => e.LinkedDate >= day && e.LinkedDate < nextDay);
-        }
-        else
-        {
-            if (filter.From.HasValue)
-            {
-                query = query.Where(e => e.LinkedDate >= filter.From.Value);
-            }
-
-            if (filter.To.HasValue)
-            {
-                query = query.Where(e => e.LinkedDate < filter.To.Value);
-            }
-        }
-
-        return await query
-            .OrderByDescending(e => e.LinkedDate)
-            .Take(filter.Limit)
+        // EF Core's SQLite provider cannot translate DateTimeOffset comparisons or ORDER BY to SQL.
+        // Push the SQL-translatable filters to SQLite, then apply LinkedDate filtering and ordering
+        // in memory so existing ISO-8601 TEXT rows remain compatible.
+        IEnumerable<FileEntryDto> results = await query
             .Select(e => new FileEntryDto
             {
                 InfoHash = e.InfoHash,
@@ -69,5 +51,29 @@ public sealed class FileEntryQueryService : IFileEntryQueryService
             })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
+
+        if (filter.Date.HasValue)
+        {
+            var day = new DateTimeOffset(filter.Date.Value.Date, filter.Date.Value.Offset);
+            var nextDay = day.AddDays(1);
+            results = results.Where(e => e.LinkedDate >= day && e.LinkedDate < nextDay);
+        }
+        else
+        {
+            if (filter.From.HasValue)
+            {
+                results = results.Where(e => e.LinkedDate >= filter.From.Value);
+            }
+
+            if (filter.To.HasValue)
+            {
+                results = results.Where(e => e.LinkedDate < filter.To.Value);
+            }
+        }
+
+        return results
+            .OrderByDescending(e => e.LinkedDate)
+            .Take(filter.Limit)
+            .ToList();
     }
 }
