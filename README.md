@@ -196,12 +196,28 @@ as before):
 
 | Event | When | Body |
 | --- | --- | --- |
-| `linked` | once per sync cycle, if something was placed or failed | `{ "linked": [...], "errors": [...] }` (below); items of agent jobs also carry `job_id` and `provider` |
+| `linked` | once per sync cycle, if something was placed or failed | `{ "event": "linked", "linked": [...], "errors": [...] }` (below); items of agent jobs also carry `job_id` and `provider` |
 | `job_status` | on every job status change, one POST each (one per job, however many releases it has) | see below |
 | `source_error` | a source turns `auth_failed`, `challenge`, or `error` | `{ "event", "source", "status", "message" }` |
 
-`job_status` and `source_error` are delivered in order by a background queue and retried up to
-5 times with a growing delay. `job_status` body (`files` lists at most 200 placed files;
+All webhook events (`linked`, `job_status`, `source_error`) are persisted into the SQLite
+`WebhookOutbox` table before delivery, so events survive restarts and `linked` never blocks
+a sync cycle. Each webhook is delivered in strict FIFO order by its own isolated background
+worker with exponential backoff retries (a slow or failing endpoint does not delay healthy
+webhooks). Target URLs and headers are resolved live on every attempt and secret header
+values are never stored in the outbox. Delivery settings can be configured (and hot-reloaded)
+under `webhookDelivery:` in `configuration.yml`:
+
+```yaml
+webhookDelivery:
+  max_retries: 5             # retries after a failed attempt (0 = no retries)
+  first_retry_delay_sec: 2   # initial retry delay; doubles on each retry
+  max_retry_delay_sec: 300   # cap for exponential backoff
+  poll_interval_sec: 5       # fallback outbox scan interval
+  retention_days: 7          # days to keep delivered/failed/cancelled rows
+```
+
+`job_status` body (`files` lists at most 200 placed files;
 `files_total` has the full count):
 
 ```json
@@ -265,8 +281,9 @@ webhooks:
 Auth*). Header values are secrets: the web UI shows only the names (leave a value empty when
 editing to keep it), the About page and the database view hide them. Pass a value as a Docker
 secret named after its key, e.g. `Webhooks__0__headers__0__value`. Headers HTTP or Convy set
-themselves (`Host`, `Content-Type`, `Content-Length`, `X-Convy-Test`, …) cannot be overridden; an
-invalid header in `configuration.yml` is left out with a warning in the log.
+themselves (`Host`, `Content-Type`, `Content-Length`, `X-Convy-Test`, …) cannot be overridden;
+invalid or duplicate headers in `configuration.yml` are validated and stripped on config
+load/reload with an error in the log (without logging values), while keeping the webhook active.
 
 The `linked` webhook fires once at the end of each sync cycle if at least one item was linked
 or an error occurred. The request is a single POST with a JSON body containing all
@@ -290,10 +307,11 @@ webhooks:
     url: https://example.com/hook
 ```
 
-The POST body is always a JSON object with two arrays:
+The POST body is always a JSON object with `event` set to `"linked"` and two arrays:
 
 ```json
 {
+  "event": "linked",
   "linked": [
     {"category": "Movies", "torrent": "My Film"},
     {"category": "Anime", "torrent": "Show S02"}
@@ -304,7 +322,8 @@ The POST body is always a JSON object with two arrays:
 }
 ```
 
-Each param maps a torrent property to a field in each `linked` item:
+Each param maps a torrent property to a field in each `linked` item (or, for `Query`, appends
+a repeated query parameter such as `?key=v1&key=v2` for each linked item):
 
 | Field | Description |
 | --- | --- |

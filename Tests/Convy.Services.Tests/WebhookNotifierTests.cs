@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using Convy.Services.Webhooks;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Convy.Services.Tests;
@@ -33,11 +34,6 @@ public class WebhookNotifierTests
             ["tags"] = "sub",
         };
 
-    private static WebhookNotifier Create(
-        IReadOnlyList<WebhookConfig> configs,
-        FakeHandler handler) =>
-        new(() => configs, new WebhookSender(new HttpClient(handler), NullLogger<WebhookSender>.Instance));
-
     private static WebhookBatch BatchWith(
         IReadOnlyDictionary<string, string>[]? linked = null,
         WebhookError[]? errors = null,
@@ -51,13 +47,57 @@ public class WebhookNotifierTests
         return batch;
     }
 
+    private static async Task NotifyAndDeliverAsync(
+        IReadOnlyList<WebhookConfig> configs,
+        FakeHandler handler,
+        WebhookBatch batch,
+        int maxRetries = 0)
+    {
+        using var db = new OutboxTestDb();
+        var time = new FakeTime();
+        var catalog = new WebhookCatalog(
+            new WebhookConfigSource(new StaticOptions<List<WebhookConfig>>([.. configs]), NullLogger<WebhookConfigSource>.Instance),
+            new EfWebhookStore(db, time),
+            NullLogger<WebhookCatalog>.Instance);
+        var outbox = new EfWebhookOutboxStore(db, time);
+        var sender = new WebhookSender(new HttpClient(handler), NullLogger<WebhookSender>.Instance);
+        var dispatcher = new WebhookEventDispatcher(
+            catalog,
+            outbox,
+            sender,
+            new StaticOptions<WebhookDeliveryOptions>(new WebhookDeliveryOptions { MaxRetries = maxRetries }),
+            time,
+            NullLogger<WebhookEventDispatcher>.Instance);
+        var notifier = new WebhookNotifier(catalog, outbox, dispatcher, NullLogger<WebhookNotifier>.Instance);
+
+        await notifier.NotifyAsync(batch, CancellationToken.None);
+
+        using var stop = new CancellationTokenSource();
+        var run = dispatcher.RunAsync(stop.Token);
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            await using var ctx = db.CreateDbContext();
+            var remaining = await ctx.WebhookOutbox.CountAsync(
+                e => e.Status == WebhookOutboxStatus.Pending || e.Status == WebhookOutboxStatus.Delivering);
+            if (remaining == 0)
+            {
+                break;
+            }
+
+            await Task.Delay(10);
+        }
+
+        await stop.CancelAsync();
+        await run;
+    }
+
     [Fact]
     public async Task NoWebhooks_DoesNothing()
     {
         var handler = new FakeHandler();
-        var notifier = Create([], handler);
-
-        await notifier.NotifyAsync(BatchWith([Torrent1]), CancellationToken.None);
+        await NotifyAndDeliverAsync([], handler, BatchWith([Torrent1]));
 
         Assert.Empty(handler.Requests);
     }
@@ -66,20 +106,19 @@ public class WebhookNotifierTests
     public async Task EmptyBatch_DoesNothing()
     {
         var handler = new FakeHandler();
-        var notifier = Create([new WebhookConfig { Url = "https://example.com/hook" }], handler);
-
-        await notifier.NotifyAsync(new WebhookBatch(), CancellationToken.None);
+        await NotifyAndDeliverAsync([new WebhookConfig { Url = "https://example.com/hook" }], handler, new WebhookBatch());
 
         Assert.Empty(handler.Requests);
     }
 
     [Fact]
-    public async Task NoParams_SendsAllPropertiesInBody()
+    public async Task NoParams_SendsAllPropertiesAndEventNameInBody()
     {
         var handler = new FakeHandler();
-        var notifier = Create([new WebhookConfig { Url = "https://example.com/hook" }], handler);
-
-        await notifier.NotifyAsync(BatchWith([Torrent1, Torrent2]), CancellationToken.None);
+        await NotifyAndDeliverAsync(
+            [new WebhookConfig { Url = "https://example.com/hook" }],
+            handler,
+            BatchWith([Torrent1, Torrent2]));
 
         Assert.Single(handler.Requests);
         var (method, uri, body) = handler.Requests[0];
@@ -87,6 +126,8 @@ public class WebhookNotifierTests
         Assert.Equal("", uri.Query);
 
         var json = JsonSerializer.Deserialize<JsonElement>(body!);
+        Assert.Equal("linked", json.GetProperty("event").GetString());
+
         var linked = json.GetProperty("linked");
         Assert.Equal(2, linked.GetArrayLength());
         Assert.Equal("abc123", linked[0].GetProperty("hash").GetString());
@@ -102,15 +143,14 @@ public class WebhookNotifierTests
     public async Task ErrorsIncludedInBody()
     {
         var handler = new FakeHandler();
-        var notifier = Create([new WebhookConfig { Url = "https://example.com/hook" }], handler);
-
         var batch = BatchWith(
             linked: [Torrent1],
             errors: [new WebhookError("bad789", "Link failed")]);
 
-        await notifier.NotifyAsync(batch, CancellationToken.None);
+        await NotifyAndDeliverAsync([new WebhookConfig { Url = "https://example.com/hook" }], handler, batch);
 
         var json = JsonSerializer.Deserialize<JsonElement>(handler.Requests[0].Body!);
+        Assert.Equal("linked", json.GetProperty("event").GetString());
         var linked = json.GetProperty("linked");
         Assert.Equal(1, linked.GetArrayLength());
 
@@ -124,14 +164,13 @@ public class WebhookNotifierTests
     public async Task ErrorsOnly_StillSendsWebhook()
     {
         var handler = new FakeHandler();
-        var notifier = Create([new WebhookConfig { Url = "https://example.com/hook" }], handler);
-
         var batch = BatchWith(errors: [new WebhookError("bad789", "Boom")]);
 
-        await notifier.NotifyAsync(batch, CancellationToken.None);
+        await NotifyAndDeliverAsync([new WebhookConfig { Url = "https://example.com/hook" }], handler, batch);
 
         Assert.Single(handler.Requests);
         var json = JsonSerializer.Deserialize<JsonElement>(handler.Requests[0].Body!);
+        Assert.Equal("linked", json.GetProperty("event").GetString());
         Assert.Equal(0, json.GetProperty("linked").GetArrayLength());
         Assert.Equal(1, json.GetProperty("errors").GetArrayLength());
     }
@@ -150,10 +189,10 @@ public class WebhookNotifierTests
             ]
         };
 
-        var notifier = Create([config], handler);
-        await notifier.NotifyAsync(BatchWith([Torrent1]), CancellationToken.None);
+        await NotifyAndDeliverAsync([config], handler, BatchWith([Torrent1]));
 
         var json = JsonSerializer.Deserialize<JsonElement>(handler.Requests[0].Body!);
+        Assert.Equal("linked", json.GetProperty("event").GetString());
         var item = json.GetProperty("linked")[0];
         Assert.Equal("Movies", item.GetProperty("cat").GetString());
         Assert.Equal("abc123", item.GetProperty("h").GetString());
@@ -176,11 +215,79 @@ public class WebhookNotifierTests
             ]
         };
 
-        var notifier = Create([config], handler);
-        await notifier.NotifyAsync(BatchWith([Torrent1]), CancellationToken.None);
+        await NotifyAndDeliverAsync([config], handler, BatchWith([Torrent1]));
 
         var (_, uri, _) = handler.Requests[0];
         Assert.Contains("cat=Movies", uri.Query);
+    }
+
+    [Fact]
+    public async Task MultipleLinkedItems_QueryParamsAreRepeatedWithoutOverwriting()
+    {
+        var handler = new FakeHandler();
+        var config = new WebhookConfig
+        {
+            Url = "https://example.com/hook",
+            Params =
+            [
+                new WebhookParam { Place = WebhookParamPlace.Query, Name = "cat", Value = "category" },
+                new WebhookParam { Place = WebhookParamPlace.Query, Name = "h", Value = "hash" },
+                new WebhookParam { Place = WebhookParamPlace.Body, Name = "title", Value = "name" },
+            ]
+        };
+
+        await NotifyAndDeliverAsync([config], handler, BatchWith([Torrent1, Torrent2]));
+
+        var (_, uri, body) = Assert.Single(handler.Requests);
+        Assert.Equal("?cat=Movies&h=abc123&cat=Anime&h=def456", uri.Query);
+
+        var json = JsonSerializer.Deserialize<JsonElement>(body!);
+        Assert.Equal("linked", json.GetProperty("event").GetString());
+        Assert.Equal(2, json.GetProperty("linked").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task NotifyAsync_EnqueuesToOutboxWithoutWaitingForHttpDelivery()
+    {
+        using var db = new OutboxTestDb();
+        var time = new FakeTime();
+        var blocker = new TaskCompletionSource<HttpResponseMessage>();
+        var handler = new FakeHandler { BlockedResponse = blocker.Task };
+        var catalog = new WebhookCatalog(
+            new WebhookConfigSource(
+                new StaticOptions<List<WebhookConfig>>([new WebhookConfig { Name = "slow", Url = "https://example.com/slow" }]),
+                NullLogger<WebhookConfigSource>.Instance),
+            new EfWebhookStore(db, time),
+            NullLogger<WebhookCatalog>.Instance);
+        var outbox = new EfWebhookOutboxStore(db, time);
+        var notifier = new WebhookNotifier(catalog, outbox, signal: null, NullLogger<WebhookNotifier>.Instance);
+
+        await notifier.NotifyAsync(BatchWith([Torrent1]), CancellationToken.None);
+
+        Assert.Empty(handler.Requests);
+        await using var ctx = db.CreateDbContext();
+        var row = Assert.Single(await ctx.WebhookOutbox.ToListAsync());
+        Assert.Equal("file:name:slow", row.WebhookId);
+        Assert.Equal(WebhookEvents.Linked, row.EventName);
+        Assert.Equal(WebhookOutboxStatus.Pending, row.Status);
+        var payload = JsonDocument.Parse(row.BodyJson).RootElement;
+        Assert.Equal("linked", payload.GetProperty("event").GetString());
+    }
+
+    [Fact]
+    public async Task NotifyAsync_SwallowsOutboxPersistenceErrors()
+    {
+        using var db = new OutboxTestDb();
+        var catalog = new WebhookCatalog(
+            new WebhookConfigSource(
+                new StaticOptions<List<WebhookConfig>>([new WebhookConfig { Url = "https://example.com/hook" }]),
+                NullLogger<WebhookConfigSource>.Instance),
+            new EfWebhookStore(db, new FakeTime()),
+            NullLogger<WebhookCatalog>.Instance);
+        var notifier = new WebhookNotifier(catalog, new FailingOutboxStore(), signal: null, NullLogger<WebhookNotifier>.Instance);
+
+        // Must not throw even when SQLite persistence fails.
+        await notifier.NotifyAsync(BatchWith([Torrent1]), CancellationToken.None);
     }
 
     [Fact]
@@ -193,8 +300,7 @@ public class WebhookNotifierTests
             new() { Url = "https://example.com/hook2" },
         };
 
-        var notifier = Create(configs, handler);
-        await notifier.NotifyAsync(BatchWith([Torrent1]), CancellationToken.None);
+        await NotifyAndDeliverAsync(configs, handler, BatchWith([Torrent1]));
 
         Assert.Equal(2, handler.Requests.Count);
     }
@@ -209,8 +315,7 @@ public class WebhookNotifierTests
             new() { Url = "https://example.com/hook2" },
         };
 
-        var notifier = Create(configs, handler);
-        await notifier.NotifyAsync(BatchWith([Torrent1]), CancellationToken.None);
+        await NotifyAndDeliverAsync(configs, handler, BatchWith([Torrent1]));
 
         Assert.Equal(2, handler.Requests.Count);
     }
@@ -228,8 +333,7 @@ public class WebhookNotifierTests
             ]
         };
 
-        var notifier = Create([config], handler);
-        await notifier.NotifyAsync(BatchWith([Torrent1]), CancellationToken.None);
+        await NotifyAndDeliverAsync([config], handler, BatchWith([Torrent1]));
 
         var json = JsonSerializer.Deserialize<JsonElement>(handler.Requests[0].Body!);
         Assert.Equal("", json.GetProperty("linked")[0].GetProperty("x").GetString());
@@ -248,8 +352,7 @@ public class WebhookNotifierTests
             ]
         };
 
-        var notifier = Create([config], handler);
-        await notifier.NotifyAsync(BatchWith([Torrent1]), CancellationToken.None);
+        await NotifyAndDeliverAsync([config], handler, BatchWith([Torrent1]));
 
         var (_, uri, _) = handler.Requests[0];
         Assert.Contains("token=secret", uri.Query);
@@ -270,8 +373,7 @@ public class WebhookNotifierTests
         batch.AddLinked("movies", Torrent1);
         batch.AddLinked("anime", Torrent2);
 
-        var notifier = Create([config], handler);
-        await notifier.NotifyAsync(batch, CancellationToken.None);
+        await NotifyAndDeliverAsync([config], handler, batch);
 
         Assert.Single(handler.Requests);
         var json = JsonSerializer.Deserialize<JsonElement>(handler.Requests[0].Body!);
@@ -290,8 +392,7 @@ public class WebhookNotifierTests
         batch.AddLinked("movies", Torrent1);
         batch.AddLinked("anime", Torrent2);
 
-        var notifier = Create([config], handler);
-        await notifier.NotifyAsync(batch, CancellationToken.None);
+        await NotifyAndDeliverAsync([config], handler, batch);
 
         Assert.Single(handler.Requests);
         var json = JsonSerializer.Deserialize<JsonElement>(handler.Requests[0].Body!);
@@ -311,8 +412,7 @@ public class WebhookNotifierTests
         var batch = new WebhookBatch();
         batch.AddLinked("movies", Torrent1);
 
-        var notifier = Create([config], handler);
-        await notifier.NotifyAsync(batch, CancellationToken.None);
+        await NotifyAndDeliverAsync([config], handler, batch);
 
         Assert.Empty(handler.Requests);
     }
@@ -331,8 +431,7 @@ public class WebhookNotifierTests
         batch.AddLinked("movies", Torrent1);
         batch.Errors.Add(new WebhookError("bad789", "Boom"));
 
-        var notifier = Create([config], handler);
-        await notifier.NotifyAsync(batch, CancellationToken.None);
+        await NotifyAndDeliverAsync([config], handler, batch);
 
         Assert.Single(handler.Requests);
         var json = JsonSerializer.Deserialize<JsonElement>(handler.Requests[0].Body!);
@@ -354,8 +453,7 @@ public class WebhookNotifierTests
         batch.AddLinked("movies", Torrent1);
         batch.AddLinked("anime", Torrent2);
 
-        var notifier = Create(configs, handler);
-        await notifier.NotifyAsync(batch, CancellationToken.None);
+        await NotifyAndDeliverAsync(configs, handler, batch);
 
         Assert.Equal(2, handler.Requests.Count);
 
@@ -385,8 +483,7 @@ public class WebhookNotifierTests
         // Rule name is null (unnamed rule) -> should not match a scoped webhook.
         var batch = BatchWith([Torrent1], ruleName: null);
 
-        var notifier = Create([config], handler);
-        await notifier.NotifyAsync(batch, CancellationToken.None);
+        await NotifyAndDeliverAsync([config], handler, batch);
 
         Assert.Empty(handler.Requests);
     }
@@ -395,13 +492,11 @@ public class WebhookNotifierTests
     public async Task WebhooksWithoutLinkedEventAreNotCalled()
     {
         var handler = new FakeHandler();
-        var notifier = Create(
+        await NotifyAndDeliverAsync(
         [
             new WebhookConfig { Url = "https://jobs.example.com/hook", Events = ["job_status"] },
             new WebhookConfig { Url = "https://both.example.com/hook", Events = ["job_status", "linked"] },
-        ], handler);
-
-        await notifier.NotifyAsync(BatchWith([Torrent1]), CancellationToken.None);
+        ], handler, BatchWith([Torrent1]));
 
         Assert.Equal("both.example.com", Assert.Single(handler.Requests).Uri.Host);
     }
@@ -410,18 +505,27 @@ public class WebhookNotifierTests
     {
         public List<(HttpMethod Method, Uri Uri, string? Body)> Requests { get; } = [];
         public string? FailOnUrl { get; init; }
+        public Task<HttpResponseMessage>? BlockedResponse { get; init; }
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
+            if (BlockedResponse is not null)
+            {
+                return await BlockedResponse.WaitAsync(cancellationToken);
+            }
+
             string? body = null;
             if (request.Content is not null)
             {
                 body = await request.Content.ReadAsStringAsync(cancellationToken);
             }
 
-            Requests.Add((request.Method, request.RequestUri!, body));
+            lock (Requests)
+            {
+                Requests.Add((request.Method, request.RequestUri!, body));
+            }
 
             if (FailOnUrl is not null && request.RequestUri!.ToString().StartsWith(FailOnUrl))
             {
@@ -430,5 +534,20 @@ public class WebhookNotifierTests
 
             return new HttpResponseMessage(HttpStatusCode.OK);
         }
+    }
+
+    private sealed class FailingOutboxStore : IWebhookOutboxStore
+    {
+        public Task EnqueueAsync(IReadOnlyList<NewWebhookOutboxItem> items, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("SQLite database is locked.");
+
+        public Task<int> RecoverInFlightAsync(CancellationToken cancellationToken) => Task.FromResult(0);
+        public Task<IReadOnlyList<string>> GetPendingWebhookIdsAsync(CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>([]);
+        public Task<OutboxClaimResult> TryClaimNextAsync(string webhookId, CancellationToken cancellationToken) => Task.FromResult(new OutboxClaimResult(null, null));
+        public Task MarkDeliveredAsync(int id, DateTimeOffset expiresAt, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task MarkRetryAsync(int id, long nextAttemptAtUnixSeconds, string? lastError, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task MarkFailedAsync(int id, string? lastError, DateTimeOffset expiresAt, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task MarkCancelledAsync(int id, string? reason, DateTimeOffset expiresAt, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<int> PurgeExpiredAsync(CancellationToken cancellationToken) => Task.FromResult(0);
     }
 }
