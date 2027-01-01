@@ -27,6 +27,7 @@ public sealed class CaptchaWindowRelayTests : IAsyncLifetime
     private Uri _serviceUrl = null!;
     private readonly CaptchaOptions _options = new() { Key = "convy-key" };
     private readonly Guid _known = Guid.NewGuid();
+    private volatile string[] _domains = ["Gallery.test", ".e-hentai.org", " "];
 
     public async Task InitializeAsync()
     {
@@ -49,7 +50,7 @@ public sealed class CaptchaWindowRelayTests : IAsyncLifetime
         convy.Services.AddSingleton(sp => new CaptchaWindowRelay(
             sp.GetRequiredService<CaptchaRelay>(),
             sp.GetRequiredService<IOptionsMonitor<CaptchaOptions>>(),
-            () => ["Gallery.test", ".e-hentai.org", " "],
+            () => _domains,
             NullLogger<CaptchaWindowRelay>.Instance));
         _convy = convy.Build();
         _convy.UseWebSockets();
@@ -120,14 +121,70 @@ public sealed class CaptchaWindowRelayTests : IAsyncLifetime
         Assert.Equal("interactive", (string?)hello["kind"]);
         Assert.Equal(["e-hentai.org", "gallery.test"], hello["domains"]!.AsArray().Select(d => (string?)d));
 
-        // A tab cannot name itself again or register as an automatic solver; a repeated key or a non-object is dropped.
+        // A tab cannot name itself again or register as an automatic solver; a repeated key, non-object, or binary frame is dropped.
         await SendTextAsync(tab, """{"type":"hello","name":"evil","kind":"automatic","domains":["*"]}""");
         await SendTextAsync(tab, """{"type":"accept","type":"take","challengeId":"1"}""");
         await SendTextAsync(tab, """["accept"]""");
         await SendTextAsync(tab, """{"type":"take"}""");
+        await tab.SendAsync(new byte[] { 0x01, 0x02, 0x03 }, WebSocketMessageType.Binary, true, CancellationToken.None);
         await SendTextAsync(tab, """{ "type": "decline", "challengeId": "2" }""");
 
         Assert.Equal("""{"type":"decline","challengeId":"2"}""", await ReceiveTextAsync(tab));
+
+        await tab.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+        Assert.Equal(WebSocketMessageType.Close, (await ReceiveAsync(tab)).Type);
+    }
+
+    [Fact]
+    public async Task NotifyDomainsChangedCleanlyClosesActiveSolversAndReconnectSendsUpdatedDomains()
+    {
+        _options.Url = _serviceUrl.AbsoluteUri;
+        var relay = _convy.Services.GetRequiredService<CaptchaWindowRelay>();
+
+        using var tab = await ConnectAsync("/api/ui/captcha/solvers/connect");
+        Assert.Equal("""{"type":"ready"}""", await ReceiveTextAsync(tab));
+        Assert.Equal(WebSocketMessageType.Binary, (await ReceiveAsync(tab)).Type);
+        var initialHello = JsonNode.Parse(await ReceiveTextAsync(tab))!;
+        Assert.Equal(["e-hentai.org", "gallery.test"], initialHello["domains"]!.AsArray().Select(d => (string?)d));
+
+        // Change the normalized domain set and notify: the active solver receives a clean NormalClosure frame.
+        _domains = ["Gallery.test", "new-site.test"];
+        relay.NotifyDomainsChanged();
+
+        var closed = await ReceiveAsync(tab);
+        Assert.Equal(WebSocketMessageType.Close, closed.Type);
+        Assert.Equal(WebSocketCloseStatus.NormalClosure, closed.Status);
+        await tab.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+
+        // Reconnecting sends a fresh hello containing the updated domains.
+        using var reconnected = await ConnectAsync("/api/ui/captcha/solvers/connect");
+        Assert.Equal("""{"type":"ready"}""", await ReceiveTextAsync(reconnected));
+        Assert.Equal(WebSocketMessageType.Binary, (await ReceiveAsync(reconnected)).Type);
+        var updatedHello = JsonNode.Parse(await ReceiveTextAsync(reconnected))!;
+        Assert.Equal(["gallery.test", "new-site.test"], updatedHello["domains"]!.AsArray().Select(d => (string?)d));
+
+        await reconnected.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+        Assert.Equal(WebSocketMessageType.Close, (await ReceiveAsync(reconnected)).Type);
+    }
+
+    [Fact]
+    public async Task NotifyDomainsChangedKeepsActiveSolverOpenWhenNormalizedDomainsAreUnchanged()
+    {
+        _options.Url = _serviceUrl.AbsoluteUri;
+        var relay = _convy.Services.GetRequiredService<CaptchaWindowRelay>();
+
+        using var tab = await ConnectAsync("/api/ui/captcha/solvers/connect");
+        Assert.Equal("""{"type":"ready"}""", await ReceiveTextAsync(tab));
+        Assert.Equal(WebSocketMessageType.Binary, (await ReceiveAsync(tab)).Type);
+        _ = await ReceiveTextAsync(tab);
+
+        // Different casing, whitespace, leading dots, duplicates, and order — identical normalized set.
+        _domains = ["  E-HENTAI.ORG ", "gallery.test", "..Gallery.test", ""];
+        relay.NotifyDomainsChanged();
+
+        // The socket stays open and continues relaying messages normally.
+        await SendTextAsync(tab, """{"type":"accept","challengeId":"9"}""");
+        Assert.Equal("""{"type":"accept","challengeId":"9"}""", await ReceiveTextAsync(tab));
 
         await tab.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
         Assert.Equal(WebSocketMessageType.Close, (await ReceiveAsync(tab)).Type);
