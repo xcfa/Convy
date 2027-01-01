@@ -136,7 +136,7 @@ public sealed class HostedServicesIntegrationTests
             using var _ = factory.CreateClient();
 
             var hostedServices = factory.Services.GetServices<IHostedService>();
-            Assert.Contains(hostedServices, s => s is OpdsDownloadWorker);
+            Assert.Contains(hostedServices, s => s is BuiltInDownloadWorker<OpdsDownload>);
 
             var dbFactory = factory.Services.GetRequiredService<IDbContextFactory<ConvyDbContext>>();
             var now = DateTimeOffset.UtcNow;
@@ -201,7 +201,7 @@ public sealed class HostedServicesIntegrationTests
             using var _ = factory.CreateClient();
 
             var hostedServices = factory.Services.GetServices<IHostedService>();
-            Assert.Contains(hostedServices, s => s is GalleryDownloadWorker);
+            Assert.Contains(hostedServices, s => s is BuiltInDownloadWorker<GalleryDownload>);
 
             var dbFactory = factory.Services.GetRequiredService<IDbContextFactory<ConvyDbContext>>();
             var now = DateTimeOffset.UtcNow;
