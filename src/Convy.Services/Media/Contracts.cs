@@ -33,7 +33,10 @@ public sealed record SearchResponse(
     [property: JsonPropertyName("sources")] IReadOnlyList<SourceSearchStatusDto> Sources,
     [property: JsonPropertyName("shown")] int Shown,
     [property: JsonPropertyName("total")] int Total,
+    [property: JsonPropertyName("offset")] int Offset,
+    [property: JsonPropertyName("next_offset")] int? NextOffset,
     [property: JsonPropertyName("has_more")] bool HasMore,
+    [property: JsonPropertyName("has_more_sources")] bool HasMoreSources,
     [property: JsonPropertyName("note")] string? Note);
 
 public sealed record SearchResultDto(
@@ -43,7 +46,7 @@ public sealed record SearchResultDto(
     [property: JsonPropertyName("title")] string Title,
     [property: JsonPropertyName("size_bytes")] long? SizeBytes,
     [property: JsonPropertyName("file_count")] int? FileCount,
-    [property: JsonPropertyName("availability")] AvailabilityDto Availability,
+    [property: JsonPropertyName("availability")] AvailabilityDto? Availability,
     [property: JsonPropertyName("matched_queries")] IReadOnlyList<string> MatchedQueries);
 
 public sealed record AvailabilityDto(
@@ -152,3 +155,26 @@ public sealed record CancelJobResponse(
     [property: JsonPropertyName("job_id")] string JobId,
     [property: JsonPropertyName("status")] string Status,
     [property: JsonPropertyName("note")] string Note);
+
+/// <summary>Progress update reported by long-running media operations (search, file listing).</summary>
+public sealed record OperationProgress(double Progress, double? Total, string? Message);
+
+/// <summary>Structured error payload returned by MCP tools when a request fails.</summary>
+public sealed record McpErrorDto(
+    [property: JsonPropertyName("code")] string Code,
+    [property: JsonPropertyName("message")] string Message,
+    [property: JsonPropertyName("details")] IReadOnlyDictionary<string, object?>? Details = null);
+
+/// <summary>Active routing rules exposed by the <c>convy://rules</c> MCP resource (excluding local filesystem paths).</summary>
+public sealed record RulesResourceResponse(
+    [property: JsonPropertyName("version")] long Version,
+    [property: JsonPropertyName("rules")] IReadOnlyList<RuleResourceDto> Rules);
+
+public sealed record RuleResourceDto(
+    [property: JsonPropertyName("name")] string? Name,
+    [property: JsonPropertyName("condition")] string Condition,
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("instruction")] string? Instruction,
+    [property: JsonPropertyName("properties")] IReadOnlyList<string> Properties,
+    [property: JsonPropertyName("matches_everything")] bool MatchesEverything,
+    [property: JsonPropertyName("unreachable")] bool Unreachable);

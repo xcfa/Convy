@@ -388,4 +388,22 @@ public class GalleryApiTests
         Assert.Equal("other", (await h.JobStore.GetGroupAsync(1, CancellationToken.None))[0].Category);
         Assert.Equal("j_1", other.JobId);
     }
+
+    [Fact]
+    public async Task StartJobCarriesResolvedExtensionMetadataThroughToStoredJob()
+    {
+        using var h = new GalleryHarness();
+        h.Gallery("g1", "One", 2);
+
+        var started = await h.Api.StartJobAsync(
+            new ApiStartJobRequest("test-gallery", GalleryHarness.Release("g1")),
+            CancellationToken.None);
+
+        Assert.Equal("j_1", started.JobId);
+        var stored = Assert.Single(await h.JobStore.GetGroupAsync(1, CancellationToken.None));
+        Assert.NotNull(stored.Metadata);
+        Assert.Equal("en", stored.Metadata!["language"]);
+        Assert.Equal("Someone", stored.Metadata["artists"]);
+        Assert.Contains("full color", stored.Metadata["tags"]);
+    }
 }
