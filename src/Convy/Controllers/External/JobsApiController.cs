@@ -2,7 +2,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using Convy.Middleware;
 using Convy.Services.External;
-using Convy.Services.Media;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
@@ -29,7 +28,7 @@ public sealed class JobsApiController : ControllerBase
 
     /// <summary>Lists jobs, optionally filtered by status (default limit 20, max 100).</summary>
     [HttpGet]
-    public Task<JobsResponse> List(
+    public Task<ApiJobsListResponse> List(
         [FromQuery] string? status,
         [FromQuery] int? limit,
         CancellationToken cancellationToken) =>
@@ -58,7 +57,7 @@ public sealed class JobsApiController : ControllerBase
 
     /// <summary>Claims a handed-off (or failed, or forced in-progress) job for post-processing.</summary>
     [HttpPost("{id}/claim")]
-    public Task<JobDto> Claim(
+    public Task<ApiProcessingJobDto> Claim(
         string id,
         [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] ApiClaimJobRequest? request,
         CancellationToken cancellationToken) =>
@@ -66,7 +65,7 @@ public sealed class JobsApiController : ControllerBase
 
     /// <summary>Marks a post-processing job completed and optionally cleans up its staging folder.</summary>
     [HttpPost("{id}/complete")]
-    public Task<ProcessingActionResponse> Complete(
+    public Task<ApiProcessingActionResponse> Complete(
         string id,
         [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] ApiCompleteJobRequest? request,
         CancellationToken cancellationToken) =>
@@ -74,7 +73,7 @@ public sealed class JobsApiController : ControllerBase
 
     /// <summary>Marks a post-processing job failed and optionally cleans up its staging folder.</summary>
     [HttpPost("{id}/fail")]
-    public Task<ProcessingActionResponse> Fail(
+    public Task<ApiProcessingActionResponse> Fail(
         string id,
         [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] ApiFailJobRequest? request,
         CancellationToken cancellationToken) =>

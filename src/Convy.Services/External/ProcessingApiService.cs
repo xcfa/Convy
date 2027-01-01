@@ -13,19 +13,19 @@ public sealed class ProcessingApiService
 
     public ProcessingApiService(MediaCatalogService catalog) => _catalog = catalog;
 
-    public Task<JobsResponse> GetJobsAsync(string? status, int? limit, CancellationToken cancellationToken) =>
-        TranslateAsync(() => _catalog.GetJobsAsync(status, limit, cancellationToken));
+    public Task<ApiJobsListResponse> GetJobsAsync(string? status, int? limit, CancellationToken cancellationToken) =>
+        TranslateAsync(async () => ApiJobsListResponse.From(await _catalog.GetJobsAsync(status, limit, cancellationToken).ConfigureAwait(false)));
 
-    public Task<JobDto> ClaimJobAsync(string jobId, bool force, CancellationToken cancellationToken) =>
-        TranslateAsync(() => _catalog.ClaimJobAsync(jobId, force, cancellationToken));
+    public Task<ApiProcessingJobDto> ClaimJobAsync(string jobId, bool force, CancellationToken cancellationToken) =>
+        TranslateAsync(async () => ApiProcessingJobDto.From(await _catalog.ClaimJobAsync(jobId, force, cancellationToken).ConfigureAwait(false)));
 
-    public Task<ProcessingActionResponse> CompleteJobAsync(
+    public Task<ApiProcessingActionResponse> CompleteJobAsync(
         string jobId, bool? cleanup, string? path, CancellationToken cancellationToken) =>
-        TranslateAsync(() => _catalog.CompleteJobAsync(jobId, cleanup, path, cancellationToken));
+        TranslateAsync(async () => ApiProcessingActionResponse.From(await _catalog.CompleteJobAsync(jobId, cleanup, path, cancellationToken).ConfigureAwait(false)));
 
-    public Task<ProcessingActionResponse> FailJobAsync(
+    public Task<ApiProcessingActionResponse> FailJobAsync(
         string jobId, string? error, bool cleanup, CancellationToken cancellationToken) =>
-        TranslateAsync(() => _catalog.FailJobAsync(jobId, error, cleanup, cancellationToken));
+        TranslateAsync(async () => ApiProcessingActionResponse.From(await _catalog.FailJobAsync(jobId, error, cleanup, cancellationToken).ConfigureAwait(false)));
 
     private static async Task<T> TranslateAsync<T>(Func<Task<T>> call)
     {

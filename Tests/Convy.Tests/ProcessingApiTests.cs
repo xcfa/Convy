@@ -127,7 +127,23 @@ public sealed class ProcessingApiTests : IAsyncLifetime
 
         var ok = await _client.GetAsync("/api/v1/jobs?status=handed_off&limit=10");
         Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
-        var body = await ok.Content.ReadFromJsonAsync<JobsResponse>();
+        var rawJson = await ok.Content.ReadAsStringAsync();
+        using (var doc = JsonDocument.Parse(rawJson))
+        {
+            var jobEl = Assert.Single(doc.RootElement.GetProperty("jobs").EnumerateArray());
+            // Verify REST v1 camelCase contract and omission of null properties.
+            Assert.Equal(j1.JobId, jobEl.GetProperty("jobId").GetString());
+            Assert.True(jobEl.TryGetProperty("createdAt", out _));
+            Assert.False(jobEl.TryGetProperty("job_id", out _));
+            Assert.False(jobEl.TryGetProperty("created_at", out _));
+            Assert.False(jobEl.TryGetProperty("speedBytesPerSecond", out _));
+            Assert.False(jobEl.TryGetProperty("downloadedBytes", out _));
+            Assert.False(jobEl.TryGetProperty("error", out _));
+            Assert.False(jobEl.TryGetProperty("releases", out _));
+            Assert.DoesNotContain(jobEl.EnumerateObject(), p => p.Value.ValueKind == JsonValueKind.Null);
+        }
+
+        var body = JsonSerializer.Deserialize<ApiJobsListResponse>(rawJson, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         Assert.NotNull(body);
         var only = Assert.Single(body.Jobs);
         Assert.Equal(j1.JobId, only.JobId);
@@ -156,7 +172,7 @@ public sealed class ProcessingApiTests : IAsyncLifetime
         // Claim -> 200 processing
         var claimResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/claim", new { });
         Assert.Equal(HttpStatusCode.OK, claimResp.StatusCode);
-        var claimed = await claimResp.Content.ReadFromJsonAsync<JobDto>();
+        var claimed = await claimResp.Content.ReadFromJsonAsync<ApiProcessingJobDto>();
         Assert.Equal("processing", claimed!.Status);
 
         // Duplicate claim without force -> 409 ProblemDetails
@@ -180,7 +196,15 @@ public sealed class ProcessingApiTests : IAsyncLifetime
         // Fail -> 200 processing_failed, cleanup default false
         var failResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/fail", new { error = "beets exit 1" });
         Assert.Equal(HttpStatusCode.OK, failResp.StatusCode);
-        var failed = await failResp.Content.ReadFromJsonAsync<ProcessingActionResponse>();
+        var failedRaw = await failResp.Content.ReadAsStringAsync();
+        using (var doc = JsonDocument.Parse(failedRaw))
+        {
+            Assert.True(doc.RootElement.TryGetProperty("cleanedUp", out var cleanedUpEl));
+            Assert.False(cleanedUpEl.GetBoolean());
+            Assert.False(doc.RootElement.TryGetProperty("cleaned_up", out _));
+        }
+
+        var failed = JsonSerializer.Deserialize<ApiProcessingActionResponse>(failedRaw, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         Assert.Equal("processing_failed", failed!.Job.Status);
         Assert.Equal("beets exit 1", failed.Job.Error);
         Assert.False(failed.CleanedUp);
@@ -189,10 +213,10 @@ public sealed class ProcessingApiTests : IAsyncLifetime
         var reclaimResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/claim", new { });
         Assert.Equal(HttpStatusCode.OK, reclaimResp.StatusCode);
 
-        // Complete -> 200 completed, cleaned_up true
+        // Complete -> 200 completed, cleanedUp true
         var completeResp = await _client.PostAsJsonAsync($"/api/v1/jobs/{job.JobId}/complete", new { });
         Assert.Equal(HttpStatusCode.OK, completeResp.StatusCode);
-        var completed = await completeResp.Content.ReadFromJsonAsync<ProcessingActionResponse>();
+        var completed = await completeResp.Content.ReadFromJsonAsync<ApiProcessingActionResponse>();
         Assert.Equal("completed", completed!.Job.Status);
         Assert.Equal("/data/media/music/Album", completed.Job.Path);
         Assert.True(completed.CleanedUp);

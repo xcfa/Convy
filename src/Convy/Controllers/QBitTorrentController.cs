@@ -6,7 +6,6 @@ using System.IO;
 
 namespace Convy.Controllers
 {
-	[ApiController]
 	[Route("api/v1")]
 	[ApiExplorerSettings(GroupName = "v1")]
 	public class QBitTorrentController: ControllerBase

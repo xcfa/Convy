@@ -585,9 +585,9 @@ through a small REST API behind the MCP key (`MCP__APIKEY`, as `X-Api-Key` or
 | `POST /api/v1/jobs` `{ "sourceId", "contentId", "category"? }` | starts a download job (or returns the running one for the same release): `jobId` |
 | `GET /api/v1/jobs/{id}` | `status`, `title`, `pagesDone`, `pagesTotal`, `sizeBytes`, `archiveReady`, `error` |
 | `GET /api/v1/jobs/{id}/archive` | streams the CBZ once `archiveReady` is true (range requests supported) |
-| `POST /api/v1/jobs/{id}/claim` `{ "force"? }` | claims a `handed_off` / `processing_failed` (or `processing` with `force: true`) job for post-processing (`200` `JobDto`, `404` unknown job, `409` invalid state / conflict) |
-| `POST /api/v1/jobs/{id}/complete` `{ "cleanup"?, "path"? }` | marks a `processing` or `handed_off` job `completed` and optionally cleans up `<processing_path>/<job_id>` (`200` `{ "job", "cleaned_up" }`) |
-| `POST /api/v1/jobs/{id}/fail` `{ "error", "cleanup"? }` | marks a `processing` or `handed_off` job `processing_failed` (`200` `{ "job", "cleaned_up" }`, `400` missing error) |
+| `POST /api/v1/jobs/{id}/claim` `{ "force"? }` | claims a `handed_off` / `processing_failed` (or `processing` with `force: true`) job for post-processing (`200` camelCase job object, `404` unknown job, `409` invalid state / conflict) |
+| `POST /api/v1/jobs/{id}/complete` `{ "cleanup"?, "path"? }` | marks a `processing` or `handed_off` job `completed` and optionally cleans up `<processing_path>/<job_id>` (`200` `{ "job", "cleanedUp" }`) |
+| `POST /api/v1/jobs/{id}/fail` `{ "error", "cleanup"? }` | marks a `processing` or `handed_off` job `processing_failed` (`200` `{ "job", "cleanedUp" }`, `400` missing error) |
 | `/api/captcha/…` | the API of the service of checks, relayed with Convy's key (see [Bot checks](#bot-checks-and-captchas)) |
 
 Errors follow RFC 7807 `ProblemDetails` (`application/problem+json` with `type`, `title`,
