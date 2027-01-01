@@ -202,19 +202,18 @@ public class Program
 		builder.Services.AddSingleton<JobTransitions>();
 		builder.Services.AddSingleton<JobService>();
 
-		// Webhooks: the `linked` batch after each sync cycle, plus single events (job status,
-		// source errors) delivered with retries by a background dispatcher. The configuration
-		// is read on every send, so edits to configuration.yml apply without a restart.
+		// Webhooks: linked batches, job status changes, and source errors are persisted to the
+		// SQLite outbox and delivered by isolated per-webhook workers with retries. The configuration
+		// is read on every enqueue/delivery, so edits to configuration.yml apply without a restart.
 		builder.Services.Configure<List<WebhookConfig>>(builder.Configuration.GetSection("Webhooks"));
+		builder.Services
+			.AddOptions<WebhookDeliveryOptions>()
+			.Bind(builder.Configuration.GetSection(WebhookDeliveryOptions.SectionName));
 		// Webhooks created in the web UI live in the database and are used alongside these.
 		builder.Services.AddSingleton<WebhookConfigSource>();
 		builder.Services.AddSingleton<IWebhookStore, EfWebhookStore>();
+		builder.Services.AddSingleton<IWebhookOutboxStore, EfWebhookOutboxStore>();
 		builder.Services.AddSingleton<WebhookCatalog>();
-		builder.Services.AddSingleton<Func<IReadOnlyList<WebhookConfig>>>(sp =>
-		{
-			var catalog = sp.GetRequiredService<WebhookCatalog>();
-			return () => catalog.Active;
-		});
 		builder.Services.AddSingleton(sp => new WebhookSender(
 			new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
 			{
@@ -222,10 +221,10 @@ public class Program
 				Timeout = TimeSpan.FromSeconds(30),
 			},
 			sp.GetRequiredService<ILogger<WebhookSender>>()));
-		builder.Services.AddSingleton<IWebhookNotifier, WebhookNotifier>();
-		builder.Services.AddSingleton(new WebhookDeliveryOptions());
 		builder.Services.AddSingleton<WebhookEventDispatcher>();
 		builder.Services.AddSingleton<IWebhookEventQueue>(sp => sp.GetRequiredService<WebhookEventDispatcher>());
+		builder.Services.AddSingleton<IWebhookOutboxSignal>(sp => sp.GetRequiredService<WebhookEventDispatcher>());
+		builder.Services.AddSingleton<IWebhookNotifier, WebhookNotifier>();
 		builder.Services.AddHostedService<WebhookDispatchWorker>();
 		builder.Services.AddSingleton<ISourceHealth, SourceHealthMonitor>();
 

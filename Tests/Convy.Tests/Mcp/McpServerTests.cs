@@ -671,6 +671,8 @@ public sealed class McpServerTests : IAsyncLifetime
     private sealed class NoOpWebhookQueue : IWebhookEventQueue
     {
         public void Enqueue(WebhookEvent webhookEvent) { }
+
+        public Task EnqueueAsync(WebhookEvent webhookEvent, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class NoOpJobEvents : IJobEvents

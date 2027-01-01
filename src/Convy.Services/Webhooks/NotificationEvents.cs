@@ -19,7 +19,7 @@ public sealed class WebhookJobEvents : IJobEvents
         _logger = logger;
     }
 
-    public Task PublishAsync(JobStatusChange change, CancellationToken cancellationToken)
+    public async Task PublishAsync(JobStatusChange change, CancellationToken cancellationToken)
     {
         _logger.LogInformation(
             "Job {JobId} ({Title}): {Previous} -> {Status}",
@@ -27,15 +27,13 @@ public sealed class WebhookJobEvents : IJobEvents
 
         try
         {
-            _queue.Enqueue(ToEvent(change));
+            await _queue.EnqueueAsync(ToEvent(change), cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // The change is already saved; a notification problem must not fail it.
             _logger.LogError(ex, "Could not queue the job_status event of {JobId}.", change.Job.JobId);
         }
-
-        return Task.CompletedTask;
     }
 
     private static Dictionary<string, object?>? ToPayload(JobOrigin? origin) => origin is null

@@ -269,7 +269,7 @@ public sealed class WebhookAdminTests : IDisposable
             Headers = [new WebhookHeader { Name = "Content-Length", Value = "1" }, new WebhookHeader { Name = "X-Token", Value = "t" }],
         };
 
-        var delivery = await sender.DeliverAsync(webhook, new { }, new Dictionary<string, string>(), test: false, CancellationToken.None);
+        var delivery = await sender.DeliverAsync(webhook, new { }, [], test: false, CancellationToken.None);
 
         Assert.True(delivery.Success);
         var request = Assert.Single(_handler.Requests);
@@ -285,6 +285,7 @@ public sealed class WebhookAdminTests : IDisposable
             CancellationToken.None);
 
         var body = JsonDocument.Parse(result.RequestBody).RootElement;
+        Assert.Equal("linked", body.GetProperty("event").GetString());
         Assert.Equal("Convy test - Evanescence - Fallen", body.GetProperty("linked")[0].GetProperty("name").GetString());
         Assert.Equal(0, body.GetProperty("errors").GetArrayLength());
     }
