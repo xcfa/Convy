@@ -32,6 +32,9 @@ public sealed class NumericCompareExpression : IExpression
         return _op.Apply(actual.Value.CompareTo(_value));
     }
 
+    public bool? EvaluatePartial(IReadOnlyDictionary<string, object?> knownProperties) =>
+        knownProperties.ContainsKey(_propertyName) ? Evaluate(knownProperties) : null;
+
     public void CollectProperties(ISet<string> names) => names.Add(_propertyName);
 
     public override string ToString() => $"{_propertyName} {_op.ToSymbol()} {_value}";

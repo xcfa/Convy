@@ -20,7 +20,13 @@ public sealed class FileEntryQueryService : IFileEntryQueryService
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        var query = db.FileEntries.AsQueryable();
+        var query = db.FileEntries.AsNoTracking().AsQueryable();
+
+        if (!string.IsNullOrWhiteSpace(filter.Provider))
+        {
+            var provider = filter.Provider.Trim().ToLowerInvariant();
+            query = query.Where(e => e.Provider.ToLower() == provider);
+        }
 
         if (!string.IsNullOrEmpty(filter.InfoHash))
         {
@@ -56,11 +62,11 @@ public sealed class FileEntryQueryService : IFileEntryQueryService
             }
         }
 
-        return await query
-            .OrderByDescending(e => e.LinkedDate)
-            .Take(filter.Limit)
+        // SQLite does not support ORDER BY on DateTimeOffset columns; order after materialization.
+        var entries = await query
             .Select(e => new FileEntryDto
             {
+                Provider = e.Provider,
                 InfoHash = e.InfoHash,
                 FilePath = e.FilePath,
                 TargetPath = e.TargetPath,
@@ -69,5 +75,10 @@ public sealed class FileEntryQueryService : IFileEntryQueryService
             })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
+
+        return entries
+            .OrderByDescending(e => e.LinkedDate)
+            .Take(filter.Limit)
+            .ToList();
     }
 }

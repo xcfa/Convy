@@ -29,26 +29,29 @@ public sealed class QBittorrentApi : IQBittorrentApi, IDisposable
     /// <summary>Upper bound of one call through the client library.</summary>
     private static readonly TimeSpan LibraryTimeout = TimeSpan.FromSeconds(30);
 
-    private readonly QBitTorrentConnectionSettings _settings;
+    private readonly IOptionsMonitor<QBitTorrentConnectionSettings> _settings;
     private readonly SemaphoreSlim _connectGate = new(1, 1);
     private readonly SemaphoreSlim _loginGate = new(1, 1);
     private readonly HttpClient _http;
+    private readonly IDisposable? _settingsChangeRegistration;
 
     private QBittorrentClient? _client;
     private volatile bool _loggedIn;
 
-    public QBittorrentApi(IOptions<QBitTorrentConnectionSettings> settings)
+    public QBittorrentApi(IOptionsMonitor<QBitTorrentConnectionSettings> settings)
     {
-        _settings = settings.Value;
+        _settings = settings;
         _http = new HttpClient(new SocketsHttpHandler
         {
             CookieContainer = new CookieContainer(),
             UseCookies = true,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-        })
+        });
+        _settingsChangeRegistration = _settings.OnChange(_ =>
         {
-            BaseAddress = new Uri(_settings.Url.TrimEnd('/') + "/api/v2/"),
-        };
+            _loggedIn = false;
+            Interlocked.Exchange(ref _client, null)?.Dispose();
+        });
     }
 
     public Task<MainData> GetMainDataAsync(int rid, CancellationToken cancellationToken) =>
@@ -143,6 +146,7 @@ public sealed class QBittorrentApi : IQBittorrentApi, IDisposable
 
     public void Dispose()
     {
+        _settingsChangeRegistration?.Dispose();
         _client?.Dispose();
         _http.Dispose();
         _connectGate.Dispose();
@@ -185,7 +189,10 @@ public sealed class QBittorrentApi : IQBittorrentApi, IDisposable
         {
             await EnsureLoggedInAsync(cancellationToken).ConfigureAwait(false);
 
-            using var request = new HttpRequestMessage(method, path) { Content = content?.Invoke() };
+            using var request = new HttpRequestMessage(method, BuildApiUri(_settings.CurrentValue, path))
+            {
+                Content = content?.Invoke(),
+            };
             var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
 
             if (response.StatusCode == HttpStatusCode.Forbidden && attempt == 0)
@@ -224,12 +231,13 @@ public sealed class QBittorrentApi : IQBittorrentApi, IDisposable
                 return;
             }
 
+            var current = _settings.CurrentValue;
             using var form = new FormUrlEncodedContent(new Dictionary<string, string>
             {
-                ["username"] = _settings.Username,
-                ["password"] = _settings.Password ?? string.Empty,
+                ["username"] = current.Username ?? string.Empty,
+                ["password"] = current.Password ?? string.Empty,
             });
-            using var response = await _http.PostAsync("auth/login", form, cancellationToken).ConfigureAwait(false);
+            using var response = await _http.PostAsync(BuildApiUri(current, "auth/login"), form, cancellationToken).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode || body.Contains("Fails", StringComparison.OrdinalIgnoreCase))
@@ -304,8 +312,14 @@ public sealed class QBittorrentApi : IQBittorrentApi, IDisposable
                 return _client;
             }
 
+            var current = _settings.CurrentValue;
+            if (string.IsNullOrWhiteSpace(current.Url))
+            {
+                throw new InvalidOperationException("qBittorrent URL is not configured.");
+            }
+
             var client = await QBittorrentClient
-                .Create(_settings.Url, _settings.Username, _settings.Password ?? string.Empty, timeout: LibraryTimeout)
+                .Create(current.Url, current.Username ?? string.Empty, current.Password ?? string.Empty, timeout: LibraryTimeout)
                 .ConfigureAwait(false);
 
             try
@@ -325,5 +339,15 @@ public sealed class QBittorrentApi : IQBittorrentApi, IDisposable
         {
             _connectGate.Release();
         }
+    }
+
+    private static Uri BuildApiUri(QBitTorrentConnectionSettings settings, string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(settings.Url))
+        {
+            throw new InvalidOperationException("qBittorrent URL is not configured.");
+        }
+
+        return new Uri(settings.Url.TrimEnd('/') + "/api/v2/" + relativePath);
     }
 }

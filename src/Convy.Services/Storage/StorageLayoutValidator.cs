@@ -1,4 +1,5 @@
 using Convy.Infrastructure.Helpers;
+using Convy.PathExpressions.Mappings;
 using Convy.Services.Downloads;
 using Convy.Services.Jobs;
 using Convy.Services.Rules;
@@ -67,17 +68,19 @@ public sealed class StorageLayoutValidator
         var notChecked = new List<string>();
 
         // Everything files are linked into: the rule paths, and the folder of jobs handed off for processing.
-        var targets = new List<(string What, string? Mount)>();
+        var ruleTargets = new List<(MappingRule Rule, string What, string? Mount)>();
         foreach (var rule in rules.Mappings.Rules)
         {
             var mount = await _fileSystem.GetMountIdAsync(rule.OutputPath, cancellationToken).ConfigureAwait(false);
-            targets.Add(($"Rule '{rule.Name ?? rule.RawCondition}' path '{rule.OutputPath}'", mount));
+            ruleTargets.Add((rule, $"Rule '{rule.Name ?? rule.RawCondition}' path '{rule.OutputPath}'", mount));
         }
 
+        (string What, string? Mount)? processingTarget = null;
         if (_jobOptions.CurrentValue.ProcessingPath is { } processingPath && !string.IsNullOrWhiteSpace(processingPath))
         {
-            var mount = await _fileSystem.GetMountIdAsync(processingPath.Trim(), cancellationToken).ConfigureAwait(false);
-            targets.Add(($"jobs.processing_path '{processingPath.Trim()}'", mount));
+            var trimmed = processingPath.Trim();
+            var mount = await _fileSystem.GetMountIdAsync(trimmed, cancellationToken).ConfigureAwait(false);
+            processingTarget = ($"jobs.processing_path '{trimmed}'", mount);
         }
 
         foreach (var downloader in _downloaders.All)
@@ -110,14 +113,26 @@ public sealed class StorageLayoutValidator
                     continue;
                 }
 
-                foreach (var (what, targetMount) in targets)
+                foreach (var (rule, what, targetMount) in ruleTargets)
                 {
+                    if (!rule.CanMatchProvider(downloader.Provider))
+                    {
+                        continue;
+                    }
+
                     if (targetMount is not null && targetMount != mount)
                     {
                         problems.Add(
                             $"{what} is on a different mount than {downloader.Provider} " +
                             $"download directory '{directory}'; hard links will fail (EXDEV).");
                     }
+                }
+
+                if (processingTarget is { Mount: not null } proc && proc.Mount != mount)
+                {
+                    problems.Add(
+                        $"{proc.What} is on a different mount than {downloader.Provider} " +
+                        $"download directory '{directory}'; hard links will fail (EXDEV).");
                 }
             }
         }
