@@ -1,6 +1,6 @@
 using Convy.Data.Context;
 using Convy.Data.Entities;
-using Convy.Services.Downloaders.Opds;
+using Convy.Services.Downloaders.BuiltIn;
 using Convy.Services.Jobs;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -22,9 +22,9 @@ public sealed class RetentionService(
 
     private static readonly string[] TerminalDownloadStates =
     [
-        OpdsDownloadState.Completed.ToString().ToLowerInvariant(),
-        OpdsDownloadState.Failed.ToString().ToLowerInvariant(),
-        OpdsDownloadState.Cancelled.ToString().ToLowerInvariant(),
+        BuiltInDownloadState.Completed.ToStorageName(),
+        BuiltInDownloadState.Failed.ToStorageName(),
+        BuiltInDownloadState.Cancelled.ToStorageName(),
     ];
 
     // ProcessingFailed is intentionally excluded: it can still be re-claimed for retry.

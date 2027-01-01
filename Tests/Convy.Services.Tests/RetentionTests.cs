@@ -1,6 +1,5 @@
 using Convy.Data.Entities;
-using Convy.Services.Downloaders.Gallery;
-using Convy.Services.Downloaders.Opds;
+using Convy.Services.Downloaders.BuiltIn;
 using Convy.Services.Downloads;
 using Convy.Services.Jobs;
 using Convy.Services.Retention;
@@ -118,22 +117,22 @@ public sealed class RetentionServiceTests : IDisposable
         await using (var db = _db.CreateDbContext())
         {
             db.OpdsDownloads.AddRange(
-                MakeOpds("opds-old-completed", OpdsDownloadState.Completed, oldTime),
-                MakeOpds("opds-old-failed", OpdsDownloadState.Failed, oldTime),
-                MakeOpds("opds-old-cancelled", OpdsDownloadState.Cancelled, oldTime),
-                MakeOpds("opds-old-queued", OpdsDownloadState.Queued, oldTime),
-                MakeOpds("opds-old-downloading", OpdsDownloadState.Downloading, oldTime),
-                MakeOpds("opds-old-retrying", OpdsDownloadState.Retrying, oldTime),
-                MakeOpds("opds-recent-completed", OpdsDownloadState.Completed, recentTime));
+                MakeOpds("opds-old-completed", BuiltInDownloadState.Completed, oldTime),
+                MakeOpds("opds-old-failed", BuiltInDownloadState.Failed, oldTime),
+                MakeOpds("opds-old-cancelled", BuiltInDownloadState.Cancelled, oldTime),
+                MakeOpds("opds-old-queued", BuiltInDownloadState.Queued, oldTime),
+                MakeOpds("opds-old-downloading", BuiltInDownloadState.Downloading, oldTime),
+                MakeOpds("opds-old-retrying", BuiltInDownloadState.Retrying, oldTime),
+                MakeOpds("opds-recent-completed", BuiltInDownloadState.Completed, recentTime));
 
             db.GalleryDownloads.AddRange(
-                MakeGallery("gal-old-completed", GalleryDownloadState.Completed, oldTime),
-                MakeGallery("gal-old-failed", GalleryDownloadState.Failed, oldTime),
-                MakeGallery("gal-old-cancelled", GalleryDownloadState.Cancelled, oldTime),
-                MakeGallery("gal-old-queued", GalleryDownloadState.Queued, oldTime),
-                MakeGallery("gal-old-downloading", GalleryDownloadState.Downloading, oldTime),
-                MakeGallery("gal-old-retrying", GalleryDownloadState.Retrying, oldTime),
-                MakeGallery("gal-recent-completed", GalleryDownloadState.Completed, recentTime));
+                MakeGallery("gal-old-completed", BuiltInDownloadState.Completed, oldTime),
+                MakeGallery("gal-old-failed", BuiltInDownloadState.Failed, oldTime),
+                MakeGallery("gal-old-cancelled", BuiltInDownloadState.Cancelled, oldTime),
+                MakeGallery("gal-old-queued", BuiltInDownloadState.Queued, oldTime),
+                MakeGallery("gal-old-downloading", BuiltInDownloadState.Downloading, oldTime),
+                MakeGallery("gal-old-retrying", BuiltInDownloadState.Retrying, oldTime),
+                MakeGallery("gal-recent-completed", BuiltInDownloadState.Completed, recentTime));
 
             await db.SaveChangesAsync();
         }
@@ -247,8 +246,8 @@ public sealed class RetentionServiceTests : IDisposable
         await using (var db = _db.CreateDbContext())
         {
             db.SearchSessions.Add(new SearchSessionEntry { Id = "s1", Category = "movies", QueriesJson = "[]", SourcesJson = "[]", CreatedAt = nowUnix - 100, ExpiresAt = nowUnix - 1 });
-            db.OpdsDownloads.Add(MakeOpds("opds-1", OpdsDownloadState.Completed, oldTime));
-            db.GalleryDownloads.Add(MakeGallery("gal-1", GalleryDownloadState.Completed, oldTime));
+            db.OpdsDownloads.Add(MakeOpds("opds-1", BuiltInDownloadState.Completed, oldTime));
+            db.GalleryDownloads.Add(MakeGallery("gal-1", BuiltInDownloadState.Completed, oldTime));
             db.FileEntries.Add(new FileEntry { Provider = DownloadProviders.QBittorrent, InfoHash = "h1", FilePath = "/a", TargetPath = "/b", LinkedDate = oldTime });
             db.Jobs.Add(MakeJob(1, "j1", JobStatus.Completed, oldTime, oldTime));
             await db.SaveChangesAsync();
@@ -284,19 +283,19 @@ public sealed class RetentionServiceTests : IDisposable
         Assert.Equal(1, second.Jobs);
     }
 
-    private static OpdsDownloadEntry MakeOpds(string itemRef, OpdsDownloadState state, DateTimeOffset updatedAt) => new()
+    private static OpdsDownloadEntry MakeOpds(string itemRef, BuiltInDownloadState state, DateTimeOffset updatedAt) => new()
     {
         ItemRef = itemRef,
         CatalogId = "cat",
         Folder = "Book",
         SavePath = "/data/opds/cat/book",
         FilesJson = "[]",
-        State = state.ToString().ToLowerInvariant(),
+        State = state.ToStorageName(),
         CreatedAt = updatedAt,
         UpdatedAt = updatedAt,
     };
 
-    private static GalleryDownloadEntry MakeGallery(string itemRef, GalleryDownloadState state, DateTimeOffset updatedAt) => new()
+    private static GalleryDownloadEntry MakeGallery(string itemRef, BuiltInDownloadState state, DateTimeOffset updatedAt) => new()
     {
         ItemRef = itemRef,
         SourceId = "src",
@@ -305,7 +304,7 @@ public sealed class RetentionServiceTests : IDisposable
         Folder = "Gallery",
         FileName = "Gallery.cbz",
         SavePath = "/data/gallery/src/key",
-        State = state.ToString().ToLowerInvariant(),
+        State = state.ToStorageName(),
         CreatedAt = updatedAt,
         UpdatedAt = updatedAt,
     };

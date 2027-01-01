@@ -84,6 +84,7 @@ public sealed class ProcessingApiTests : IAsyncLifetime
         builder.Services.AddSingleton<JobService>();
         builder.Services.AddSingleton<CategoryCatalog>();
         builder.Services.AddSingleton<MediaCatalogService>();
+        builder.Services.AddSingleton<IGalleryDownloadLookup>(new GalleryDownloadLookup());
         builder.Services.AddSingleton<GalleryApiService>();
         builder.Services.AddSingleton<ProcessingApiService>();
         builder.Services.AddProblemDetails();

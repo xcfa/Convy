@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Net;
+using Convy.Services.Downloaders.BuiltIn;
 using Convy.Services.Downloaders.Opds;
 using Convy.Services.Downloads;
 using Convy.Services.Extensions;
@@ -119,7 +120,7 @@ public sealed class OpdsDownloaderTests : IDisposable
         await _runner.RunAsync(itemRef, CancellationToken.None);
 
         var download = (await _store.GetAsync(itemRef, CancellationToken.None))!;
-        Assert.Equal(OpdsDownloadState.Retrying, download.State);
+        Assert.Equal(BuiltInDownloadState.Retrying, download.State);
         Assert.Contains("web page", download.Error);
         Assert.Equal(_time.Now.AddMinutes(1), download.NextAttemptAt);
         var item = (await _downloader.GetItemAsync(itemRef, CancellationToken.None))!;
@@ -131,18 +132,18 @@ public sealed class OpdsDownloaderTests : IDisposable
 
         for (var attempt = 2; attempt <= OpdsDownloadRunner.MaxAttempts; attempt++)
         {
-            await _store.TryUpdateAsync(download with { State = OpdsDownloadState.Queued }, OpdsDownloadState.Retrying, CancellationToken.None);
+            await _store.TryUpdateAsync(download with { State = BuiltInDownloadState.Queued }, BuiltInDownloadState.Retrying, CancellationToken.None);
             await _runner.RunAsync(itemRef, CancellationToken.None);
             download = (await _store.GetAsync(itemRef, CancellationToken.None))!;
         }
 
         // After the last attempt the FB2 takes the EPUB's place.
-        Assert.Equal(OpdsDownloadState.Queued, download.State);
+        Assert.Equal(BuiltInDownloadState.Queued, download.State);
         Assert.Contains("Trying Автор - Книга.fb2 instead", download.Error);
         Assert.Equal(["Автор - Книга.fb2"], download.WantedFiles.Select(f => f.Name));
 
         await _runner.RunAsync(itemRef, CancellationToken.None);
-        Assert.Equal(OpdsDownloadState.Completed, (await _store.GetAsync(itemRef, CancellationToken.None))!.State);
+        Assert.Equal(BuiltInDownloadState.Completed, (await _store.GetAsync(itemRef, CancellationToken.None))!.State);
         Assert.True(System.IO.File.Exists(Stored("Автор - Книга.fb2")));
     }
 
@@ -154,13 +155,13 @@ public sealed class OpdsDownloaderTests : IDisposable
         for (var attempt = 1; attempt <= OpdsDownloadRunner.MaxAttempts; attempt++)
         {
             var current = (await _store.GetAsync(itemRef, CancellationToken.None))!;
-            if (current.State == OpdsDownloadState.Retrying)
-                await _store.TryUpdateAsync(current with { State = OpdsDownloadState.Queued }, OpdsDownloadState.Retrying, CancellationToken.None);
+            if (current.State == BuiltInDownloadState.Retrying)
+                await _store.TryUpdateAsync(current with { State = BuiltInDownloadState.Queued }, BuiltInDownloadState.Retrying, CancellationToken.None);
             await _runner.RunAsync(itemRef, CancellationToken.None);
         }
 
         var download = (await _store.GetAsync(itemRef, CancellationToken.None))!;
-        Assert.Equal(OpdsDownloadState.Failed, download.State);
+        Assert.Equal(BuiltInDownloadState.Failed, download.State);
         Assert.Contains("404", download.Error);
         Assert.Equal(DownloadState.Failed, (await _downloader.GetItemAsync(itemRef, CancellationToken.None))!.State);
     }
@@ -187,7 +188,7 @@ public sealed class OpdsDownloaderTests : IDisposable
 
         await _downloader.AddAsync(Book(), FileSelection.All, new AddOptions(null), CancellationToken.None);
 
-        Assert.Equal(OpdsDownloadState.Completed, (await _store.GetAsync(itemRef, CancellationToken.None))!.State);
+        Assert.Equal(BuiltInDownloadState.Completed, (await _store.GetAsync(itemRef, CancellationToken.None))!.State);
         Assert.Single(Fetched);
     }
 
@@ -199,7 +200,7 @@ public sealed class OpdsDownloaderTests : IDisposable
         await _runner.RunAsync(itemRef, CancellationToken.None);
 
         var download = (await _store.GetAsync(itemRef, CancellationToken.None))!;
-        Assert.Equal(OpdsDownloadState.Failed, download.State);
+        Assert.Equal(BuiltInDownloadState.Failed, download.State);
         Assert.Contains("'gone' is not installed", download.Error);
         Assert.Empty(Fetched);
     }
@@ -212,10 +213,10 @@ public sealed class OpdsDownloaderTests : IDisposable
     }
 
     [Theory]
-    [InlineData(OpdsDownloadState.Queued)]
-    [InlineData(OpdsDownloadState.Downloading)]
-    [InlineData(OpdsDownloadState.Retrying)]
-    public async Task AddAsyncDoesNotOverwriteOrReEnqueueActiveDownload(OpdsDownloadState activeState)
+    [InlineData(BuiltInDownloadState.Queued)]
+    [InlineData(BuiltInDownloadState.Downloading)]
+    [InlineData(BuiltInDownloadState.Retrying)]
+    public async Task AddAsyncDoesNotOverwriteOrReEnqueueActiveDownload(BuiltInDownloadState activeState)
     {
         var initialTime = _time.Now;
         var itemRef = "test-books/b5";
@@ -271,7 +272,6 @@ public sealed class OpdsDownloaderTests : IDisposable
 
             Assert.Equal(updatedPath, await _downloader.GetDownloadDirectoryAsync(new AddOptions(null), CancellationToken.None));
             Assert.Equal([updatedPath], await _downloader.GetDownloadDirectoriesAsync(CancellationToken.None));
-            Assert.True(Directory.Exists(updatedPath));
 
             var itemRef = await _downloader.AddAsync(Book(), FileSelection.All, new AddOptions(null), CancellationToken.None);
             var stored = (await _store.GetAsync(itemRef, CancellationToken.None))!;
@@ -283,6 +283,65 @@ public sealed class OpdsDownloaderTests : IDisposable
             {
                 Directory.Delete(updatedPath, recursive: true);
             }
+        }
+    }
+
+    [Fact]
+    public async Task GetDownloadDirectoriesAsyncDoesNotCreateMissingDirectory()
+    {
+        Assert.False(Directory.Exists(_downloads));
+
+        var dirs = await _downloader.GetDownloadDirectoriesAsync(CancellationToken.None);
+
+        Assert.Equal([_downloads], dirs);
+        Assert.False(Directory.Exists(_downloads));
+    }
+
+    [Fact]
+    public async Task CancelAsyncRetriesOnOptimisticConcurrencyContention()
+    {
+        var contendingStore = new ContendingOpdsStore(_store, failuresBeforeSuccess: 2);
+        var downloader = new OpdsDownloader(_options, contendingStore, _queue, _time, NullLogger<OpdsDownloader>.Instance);
+        var itemRef = await downloader.AddAsync(Book(), FileSelection.All, new AddOptions(null), CancellationToken.None);
+
+        await downloader.CancelAsync(itemRef, CancellationToken.None);
+
+        Assert.Equal(3, contendingStore.TryUpdateCalls);
+        Assert.Equal(BuiltInDownloadState.Cancelled, (await _store.GetAsync(itemRef, CancellationToken.None))!.State);
+    }
+
+    [Theory]
+    [InlineData(BuiltInDownloadState.Queued, DownloadState.Queued)]
+    [InlineData(BuiltInDownloadState.Downloading, DownloadState.Downloading)]
+    [InlineData(BuiltInDownloadState.Retrying, DownloadState.Errored)]
+    [InlineData(BuiltInDownloadState.Completed, DownloadState.Completed)]
+    [InlineData(BuiltInDownloadState.Failed, DownloadState.Failed)]
+    [InlineData(BuiltInDownloadState.Cancelled, DownloadState.Paused)]
+    public void BuiltInDownloadStateMapsToExpectedDownloadState(BuiltInDownloadState state, DownloadState expected) =>
+        Assert.Equal(expected, state.ToDownloadState());
+
+    private sealed class ContendingOpdsStore(IOpdsDownloadStore inner, int failuresBeforeSuccess) : IOpdsDownloadStore
+    {
+        public int TryUpdateCalls { get; private set; }
+
+        public Task<OpdsDownload?> GetAsync(string itemRef, CancellationToken cancellationToken) =>
+            inner.GetAsync(itemRef, cancellationToken);
+
+        public Task<IReadOnlyList<OpdsDownload>> ListAsync(CancellationToken cancellationToken) =>
+            inner.ListAsync(cancellationToken);
+
+        public Task SaveAsync(OpdsDownload download, CancellationToken cancellationToken) =>
+            inner.SaveAsync(download, cancellationToken);
+
+        public Task<bool> TryUpdateAsync(OpdsDownload download, BuiltInDownloadState expected, CancellationToken cancellationToken)
+        {
+            TryUpdateCalls++;
+            if (TryUpdateCalls <= failuresBeforeSuccess)
+            {
+                return Task.FromResult(false);
+            }
+
+            return inner.TryUpdateAsync(download, expected, cancellationToken);
         }
     }
 }
