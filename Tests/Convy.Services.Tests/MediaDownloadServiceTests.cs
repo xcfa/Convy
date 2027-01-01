@@ -37,9 +37,10 @@ public sealed class MediaDownloadServiceTests : IDisposable
                     path: /data/media/music
                 """,
         };
+        var fakeFs = new FakeFileSystem();
         _jobs = new JobService(
             new DownloaderResolver([_downloader, _books]), rules, store, new JobTransitions(store, new RecordingJobEvents()),
-            new FakeFileSystem(), new StaticOptions<JobOptions>(new JobOptions()), _time, NullLogger<JobService>.Instance);
+            fakeFs, fakeFs, new StaticOptions<JobOptions>(new JobOptions()), _time, NullLogger<JobService>.Instance);
 
         _downloader.OnAdd = p => FakeDownloader.Item(((TorrentPayload)p).InfoHash, DownloadState.Queued);
 

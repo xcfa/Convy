@@ -14,7 +14,7 @@ public class JobInstructionTests
     public void CombinesTheRulesInstructionFirst(string? rule, string? request, string? expected) =>
         Assert.Equal(expected, JobInstructions.Combine(rule, request));
 
-    private static JobRecord Release(int id, string title, string? ruleInstruction, string? destination) => new()
+    private static JobRecord Release(int id, string title, string? ruleInstruction, string? destination, string? instruction = "Keep the year.", JobStatus status = JobStatus.HandedOff) => new()
     {
         Id = id,
         GroupId = 1,
@@ -22,10 +22,10 @@ public class JobInstructionTests
         ItemRef = "h" + id,
         Category = "music",
         Title = title,
-        Status = JobStatus.Completed,
+        Status = status,
         TargetPath = "/data/processing/j_1",
         PlacedFiles = [title + "/01.flac"],
-        Instruction = "Keep the year.",
+        Instruction = instruction,
         RuleInstruction = ruleInstruction,
         Destination = destination,
     };
@@ -33,10 +33,11 @@ public class JobInstructionTests
     [Fact]
     public void JobStatusCarriesTheInstructionAndTheDestination()
     {
-        var job = new JobState { Id = 1, Releases = [Release(1, "Album", "Tag with beets.", "/data/music/Artist")], Status = JobStatus.Completed };
+        var job = new JobState { Id = 1, Releases = [Release(1, "Album", "Tag with beets.", "/data/music/Artist")], Status = JobStatus.HandedOff };
 
         var payload = WebhookJobEvents.ToEvent(new JobStatusChange(job, JobStatus.Placing)).Payload;
 
+        Assert.Equal("handed_off", payload["status"]);
         Assert.Equal("Tag with beets.\n\nKeep the year.", payload["instruction"]);
         Assert.Equal("/data/processing/j_1", payload["path"]);
         Assert.Equal("/data/music/Artist", payload["destination"]);
@@ -44,20 +45,27 @@ public class JobInstructionTests
     }
 
     [Fact]
-    public void ReleasesWithDifferentInstructionsKeepTheirOwn()
+    public void ReleasesWithDifferentInstructionsCombineDistinctInstructionsInOrder()
     {
         var job = new JobState
         {
             Id = 1,
-            Releases = [Release(1, "Album", "Tag with beets.", "/data/music/A"), Release(2, "Single", null, "/data/music/B")],
-            Status = JobStatus.Completed,
+            Releases =
+            [
+                Release(1, "Album", "Tag with beets.", "/data/music/A", instruction: null),
+                Release(2, "Single", null, "/data/music/B", instruction: "Keep the year."),
+                Release(3, "Bonus", "Tag with beets.", "/data/music/C", instruction: null),
+            ],
+            Status = JobStatus.HandedOff,
         };
 
         var payload = WebhookJobEvents.ToEvent(new JobStatusChange(job, JobStatus.Placing)).Payload;
 
-        Assert.Null(payload["instruction"]);
+        Assert.Equal("Tag with beets.\n\nKeep the year.", payload["instruction"]);
         Assert.Equal("/data/music", payload["destination"]);
         var releases = (IEnumerable<Dictionary<string, object?>>)payload["releases"]!;
-        Assert.Equal(new[] { "Tag with beets.\n\nKeep the year.", "Keep the year." }, releases.Select(r => r["instruction"]));
+        Assert.Equal(
+            new[] { "Tag with beets.", "Keep the year.", "Tag with beets." },
+            releases.Select(r => r["instruction"]));
     }
 }

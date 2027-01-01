@@ -45,10 +45,10 @@ public class SyncSettingsUpdateDto : IValidatableObject
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
         if (IntervalSeconds.HasValue
-            && TimeSpan.FromSeconds(IntervalSeconds.Value) < QBitTorrentConnectionSettings.MinSyncInterval)
+            && TimeSpan.FromSeconds(IntervalSeconds.Value) < SyncOptions.MinSyncInterval)
         {
             yield return new ValidationResult(
-                $"Interval must be >= {QBitTorrentConnectionSettings.MinSyncInterval.TotalSeconds}s.",
+                $"Interval must be >= {SyncOptions.MinSyncInterval.TotalSeconds}s.",
                 new[] { nameof(IntervalSeconds) });
         }
     }

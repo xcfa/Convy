@@ -13,6 +13,9 @@ public interface IFileEntryQueryService
 /// <summary>Filter for <see cref="IFileEntryQueryService.QueryAsync"/>. Fields combine with AND.</summary>
 public class FileEntryFilter
 {
+    /// <summary>Exact downloader provider name (case-insensitive, e.g. qbittorrent, slskd, opds).</summary>
+    public string? Provider { get; set; }
+
     /// <summary>Exact info hash.</summary>
     public string? InfoHash { get; set; }
 
@@ -38,6 +41,7 @@ public class FileEntryFilter
 /// <summary>A linked file entry projected for the API.</summary>
 public class FileEntryDto
 {
+    public required string Provider { get; set; }
     public required string InfoHash { get; set; }
     public required string FilePath { get; set; }
     public required string TargetPath { get; set; }

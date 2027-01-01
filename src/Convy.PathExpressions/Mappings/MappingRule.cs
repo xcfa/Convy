@@ -53,6 +53,21 @@ public sealed class MappingRule
         return Condition.Evaluate(properties);
     }
 
+    /// <summary>
+    /// Returns <c>true</c> if this rule's <see cref="Condition"/> can match an item from
+    /// <paramref name="provider"/>, using three-valued partial evaluation where properties
+    /// other than <c>Provider</c> are treated as indeterminate.
+    /// </summary>
+    public bool CanMatchProvider(string provider)
+    {
+        var known = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Provider"] = provider,
+        };
+
+        return Condition.EvaluatePartial(known) != false;
+    }
+
     private HashSet<string> CollectReferencedProperties()
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

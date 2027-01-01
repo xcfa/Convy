@@ -25,9 +25,16 @@ public sealed class WebhookSender
     /// Only cancellation is thrown.
     /// </summary>
     public async Task<bool> SendAsync(
-        WebhookConfig webhook, object body, IReadOnlyDictionary<string, string> query, CancellationToken cancellationToken)
+        WebhookConfig webhook, object body, IReadOnlyList<KeyValuePair<string, string>> query, CancellationToken cancellationToken)
     {
         var delivery = await DeliverAsync(webhook, body, query, test: false, cancellationToken).ConfigureAwait(false);
+        LogDelivery(webhook, delivery);
+        return delivery.Success;
+    }
+
+    /// <summary>Logs the outcome of a single webhook delivery attempt without leaking secret headers.</summary>
+    public void LogDelivery(WebhookConfig webhook, WebhookDelivery delivery)
+    {
         var name = webhook.Name ?? webhook.Url;
 
         if (delivery.Success)
@@ -42,8 +49,6 @@ public sealed class WebhookSender
         {
             _logger.LogWarning("Webhook '{Name}' returned {StatusCode}: {Body}", name, delivery.StatusCode, delivery.ResponseBody);
         }
-
-        return delivery.Success;
     }
 
     /// <summary>
@@ -52,8 +57,16 @@ public sealed class WebhookSender
     /// <paramref name="test"/> the request carries an <c>X-Convy-Test: true</c> header.
     /// Only cancellation is thrown.
     /// </summary>
-    public async Task<WebhookDelivery> DeliverAsync(
-        WebhookConfig webhook, object body, IReadOnlyDictionary<string, string> query, bool test, CancellationToken cancellationToken)
+    public Task<WebhookDelivery> DeliverAsync(
+        WebhookConfig webhook, object body, IReadOnlyList<KeyValuePair<string, string>> query, bool test, CancellationToken cancellationToken) =>
+        DeliverJsonAsync(webhook, JsonSerializer.Serialize(body), query, test, cancellationToken);
+
+    /// <summary>
+    /// Sends one request with a pre-serialized JSON body and ordered query parameters (supporting repeated keys).
+    /// Only cancellation is thrown.
+    /// </summary>
+    public async Task<WebhookDelivery> DeliverJsonAsync(
+        WebhookConfig webhook, string bodyJson, IReadOnlyList<KeyValuePair<string, string>> query, bool test, CancellationToken cancellationToken)
     {
         var url = webhook.Url;
         if (query.Count > 0)
@@ -63,14 +76,13 @@ public sealed class WebhookSender
             url += (url.Contains('?') ? '&' : '?') + queryString;
         }
 
-        var json = JsonSerializer.Serialize(body);
         var started = Stopwatch.GetTimestamp();
 
         try
         {
             // A buffered body with Content-Length: some receivers and proxies reject chunked requests.
             using var request = new HttpRequestMessage(HttpMethod.Post, url);
-            request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            request.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
             if (test)
             {
                 request.Headers.Add("X-Convy-Test", "true");
@@ -78,7 +90,7 @@ public sealed class WebhookSender
 
             foreach (var header in webhook.Headers ?? [])
             {
-                // Checked when saved from the UI; configuration.yml is only checked here.
+                // Defense-in-depth: UI validates on save and WebhookConfigSource validates on config load.
                 if (WebhookHeader.Problem(header.Name, header.Value) is { } problem)
                 {
                     _logger.LogWarning("Webhook '{Name}': header not sent. {Problem}", webhook.Name ?? webhook.Url, problem);
@@ -91,7 +103,7 @@ public sealed class WebhookSender
             using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
             var responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             return new WebhookDelivery(
-                url, json, (int)response.StatusCode, Cut(responseBody), null, Stopwatch.GetElapsedTime(started));
+                url, bodyJson, (int)response.StatusCode, Cut(responseBody), null, Stopwatch.GetElapsedTime(started));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -99,7 +111,7 @@ public sealed class WebhookSender
         }
         catch (Exception ex)
         {
-            return new WebhookDelivery(url, json, null, null, ex, Stopwatch.GetElapsedTime(started));
+            return new WebhookDelivery(url, bodyJson, null, null, ex, Stopwatch.GetElapsedTime(started));
         }
     }
 
@@ -112,17 +124,17 @@ public sealed class WebhookSender
     /// The body and query of an event for a webhook: the whole payload, or only the fields
     /// selected by its <see cref="WebhookConfig.Params"/>.
     /// </summary>
-    public static (object Body, IReadOnlyDictionary<string, string> Query) Project(
+    public static (object Body, IReadOnlyList<KeyValuePair<string, string>> Query) Project(
         WebhookConfig webhook, IReadOnlyDictionary<string, object?> payload)
     {
         if (webhook.Params is not { Count: > 0 } parameters)
         {
-            return (payload, new Dictionary<string, string>());
+            return (payload, []);
         }
 
         var lookup = new Dictionary<string, object?>(payload, StringComparer.OrdinalIgnoreCase);
         var body = new Dictionary<string, object?>();
-        var query = new Dictionary<string, string>();
+        var query = new List<KeyValuePair<string, string>>();
 
         foreach (var param in parameters)
         {
@@ -133,7 +145,7 @@ public sealed class WebhookSender
             }
             else
             {
-                query[param.Name] = Stringify(value);
+                query.Add(new KeyValuePair<string, string>(param.Name, Stringify(value)));
             }
         }
 
