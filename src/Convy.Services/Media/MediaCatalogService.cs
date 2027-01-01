@@ -111,7 +111,9 @@ public sealed class MediaCatalogService
             ? outcome.CleanedUp
                 ? "Post-processing was cancelled and the staging folder was cleaned up; the seeding download was left untouched."
                 : "Post-processing was cancelled; the seeding download was left untouched."
-            : "The download was stopped; downloaded data and created links are kept.";
+            : outcome.CleanedUp
+                ? "The download was stopped and the post-processing staging folder was cleaned up; downloaded data and created links are kept."
+                : "The download was stopped; downloaded data and created links are kept.";
 
         return new CancelJobResponse(outcome.Job.JobId, outcome.Job.Status.ToName(), note);
     }

@@ -354,6 +354,8 @@ public sealed class SyncCycleService
     {
         if (job.Status == JobStatus.Completed)
         {
+            // Already completed (including after post-processing): do not re-place or re-stage
+            // when the item is re-emitted (e.g. after a rules reload or restart).
             return ProcessOutcome.Handled;
         }
 
@@ -384,13 +386,6 @@ public sealed class SyncCycleService
         var target = PlacementPlanner.ResolveTarget(rule, job.Subpath, item.SavePath);
         var now = _timeProvider.GetUtcNow();
         var instruction = JobInstructions.Combine(rule?.Instruction, job.Instruction);
-        if ((instruction is not null || job.EffectiveInstruction is not null) && job.Status == JobStatus.Completed)
-        {
-            // An instruction job that already completed post-processing must not be re-staged
-            // when its item is re-emitted (e.g. after a rules reload or restart).
-            return ProcessOutcome.Handled;
-        }
-
         if (instruction is null)
         {
             // Placed by the rule after all (the rule changed since the forecast): no hand-off.
