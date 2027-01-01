@@ -109,35 +109,51 @@ Convy logs a warning, and the Rules page of the web UI marks them.
 
 - Comparisons: `==`, `!=`, `>`, `>=`, `<`, `<=`
 - Logic: `&&`, `||`, `!`, and parentheses for grouping
-- Collection membership: `Tags.Contains(value)`
-- Values: numbers, `true` / `false`, bare words (`Movies`) or quoted strings (`"My Show"`)
-- String and tag matching is case-insensitive
-- String and boolean properties support only `==` and `!=`; lists support only `.Contains(...)`
+- Collection membership: `Tags.Contains(value)` (exact element match on lists such as `Tags`, `Authors`, `Artists`)
+- String & regex predicates: `Name.Contains("1080p")` (substring match), `Name.StartsWith("[Sub]")`, `Name.EndsWith(".mkv")`, `Name.Matches("S\d{2}E\d{2}")`
+- Values: numbers, `true` / `false`, bare words (`Movies`) or quoted strings (`"My Show"`). Inside quoted strings, `\"` and `\\` are unescaped while other backslash escapes (`\d`, `\.`, `\[`, `\s`) are preserved for regular expressions.
+- String, tag, and regex matching is case-insensitive
+- Regular expressions in `.Matches(...)` are validated when rules load and run with a 200 ms match timeout (returning `false` on timeout to prevent ReDoS)
+- String properties support `==`, `!=`, `.Contains(...)`, `.StartsWith(...)`, `.EndsWith(...)`, and `.Matches(...)`; booleans support `==` and `!=`; lists support only `.Contains(...)`
 
 ### Properties
 
 The left-hand side of a comparison is a property of the download. `Provider` is available
-on every item; the rest come from the downloader (for qBittorrent, any torrent property).
-Common ones:
+on every item; the rest come from the downloader (for qBittorrent, any torrent property) or
+from extension metadata when a job originates from an extension source. Common ones:
 
 | Property | Meaning |
 | --- | --- |
-| `Provider` | downloader that owns the item: `qbittorrent` or `slskd` |
+| `Provider` | downloader that owns the item: `qbittorrent`, `slskd`, `opds`, `gallery` |
+| `SourceId` | id of the source that found the release (e.g. `e-hentai`, `prowlarr-3`) |
 | `Username` | Soulseek peer the files come from (slskd items only) |
 | `Size`, `TotalSize`, `Downloaded`, `Uploaded` | byte counts |
 | `Ratio`, `Progress`, `Availability` | floats |
 | `Category`, `Name`, `Tracker`, `SavePath`, `ContentPath` | strings |
-| `Tags` | tag list (use `Tags.Contains(...)`) |
+| `Tags` | tag list (use `Tags.Contains(...)`; populated from downloader tags or extension metadata) |
 | `State` | matched by name, e.g. `State == StalledUpload` |
 | `AutoTmmEnabled`, `SequentialDownloadEnabled`, `SuperSeedingEnabled` | booleans |
 | `SeedingTime`, `TimeActive`, `EstimatedTimeArrival` | durations, compared in **seconds** |
 | `AddedOn`, `CompletionOn`, `LastActivity` | timestamps, compared as **unix seconds** |
+| `Language`, `Title`, `OriginalTitle`, `Description`, `Summary`, `Uploader`, `Published`, `Series`, `Volume`, `Chapter`, `Url` | extension metadata strings |
+| `Authors`, `Artists`, `Translators`, `Groups`, `Characters` | extension metadata lists (use `.Contains(...)`) |
+| `Rating`, `AgeRating`, `Pages` | extension metadata numbers (e.g. `Rating >= 4.5`) |
+| `Nsfw` | extension metadata boolean (`Nsfw == true`) |
+| `Meta.<key>` | arbitrary dynamic extension metadata key (e.g. `Meta.language == "en"`, `Meta.customScore >= 8`, `Meta.scanGroup.StartsWith("Team")`) |
 
-**Missing properties.** Downloaders publish only the properties they know about: a Soulseek
-download has no `Ratio` or `Tags`. If a rule references at least one property the item
-doesn't have, the whole rule is skipped for that item — a single comparison is not treated as
-false, otherwise `!Tags.Contains(skip)` would be true for every Soulseek download. A property
-that exists but is unset (e.g. no category) still takes part and simply never matches.
+**Dynamic properties (`Meta.<key>`).** Any key published by an extension source is available
+under `Meta.<key>` (case-insensitive) even if it is not listed above; well-known extension
+fields (such as `Language`, `Rating`, `Authors`, `Nsfw`, `Tags`) are also exposed at the top
+level when the downloader or job does not already provide them (downloader/job values such as
+`Category`, `Provider`, or qBittorrent `Tags` take precedence). Unknown top-level property
+names still fail with a parse error to catch typos.
+
+**Missing properties.** Downloaders and sources publish only the properties they know about:
+a Soulseek download has no `Ratio` or `Tags`, and a torrent has no `Meta.<key>` or `Rating`.
+If a rule references at least one property the item doesn't have, the whole rule is skipped
+for that item — a single comparison is not treated as false, otherwise `!Tags.Contains(skip)`
+would be true for every Soulseek download. A property that exists but is unset (e.g. no
+category) still takes part and simply never matches.
 
 An unknown property, an illegal operator for a type, or a malformed rule fails fast with a
 parse error that names the offending rule. A parse failure keeps the previously loaded

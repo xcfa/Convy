@@ -326,4 +326,157 @@ public sealed class JobServiceTests : IDisposable
         Assert.Single(await _service.ListAsync(JobStatus.Downloading, null, CancellationToken.None));
         Assert.Equal(1, (await _store.CountByStatusAsync(CancellationToken.None))[JobStatus.Queued]);
     }
+
+    [Fact]
+    public async Task GetReturnsLiveSingleJobAndNullForUnknown()
+    {
+        var started = await _service.StartAsync(Request(), CancellationToken.None);
+        _downloader.Items["abc"] = FakeDownloader.Item("abc", DownloadState.Downloading, size: 1000, downloaded: 500)
+            with { DownloadSpeed = 2048 };
+
+        var view = await _service.GetAsync(started.Job.JobId, CancellationToken.None);
+
+        Assert.NotNull(view);
+        Assert.Equal(started.Job.JobId, view.Job.JobId);
+        Assert.Equal(JobStatus.Downloading, view.Status);
+        Assert.Equal(0.5, view.Progress);
+        Assert.Null(await _service.GetAsync("j_999", CancellationToken.None));
+        Assert.Null(await _service.GetAsync("not_an_id", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PerCallDownloaderTimeoutMarksHungProviderUnreachableWithoutBlockingHealthyProvider()
+    {
+        _options.DownloaderQueryTimeoutSeconds = 0.15;
+        var hung = new HangingDownloader(DownloadProviders.Slskd, Protocol.Soulseek);
+        var service = new JobService(
+            new DownloaderResolver([_downloader, hung]),
+            _rules,
+            _store,
+            new JobTransitions(_store, _events),
+            _fs,
+            new StaticOptions<JobOptions>(_options),
+            _time,
+            NullLogger<JobService>.Instance);
+
+        var healthyJob = await service.StartAsync(Request(), CancellationToken.None);
+        _downloader.Items["abc"] = FakeDownloader.Item("abc", DownloadState.Downloading, size: 1000, downloaded: 300);
+
+        var slskdReq1 = Request() with { Payload = new SoulseekPayload("alice", "album1", [new("a.mp3", 100)]), Title = "Album 1" };
+        var slskdReq2 = Request() with { Payload = new SoulseekPayload("bob", "album2", [new("b.mp3", 100)]), Title = "Album 2" };
+        var hungJob1 = await service.StartAsync(slskdReq1, CancellationToken.None);
+        var hungJob2 = await service.StartAsync(slskdReq2, CancellationToken.None);
+
+        hung.HangOnGetItem = true;
+        var views = await service.ListAsync(null, null, CancellationToken.None);
+
+        Assert.Equal(3, views.Count);
+        var healthyView = views.Single(v => v.Job.JobId == healthyJob.Job.JobId);
+        Assert.Equal(JobStatus.Downloading, healthyView.Status);
+        Assert.Null(healthyView.Error);
+
+        var hungView1 = views.Single(v => v.Job.JobId == hungJob1.Job.JobId);
+        var hungView2 = views.Single(v => v.Job.JobId == hungJob2.Job.JobId);
+        Assert.Equal(JobStatus.Queued, hungView1.Status);
+        Assert.Contains("unreachable", hungView1.Error);
+        Assert.Contains("timed out", hungView1.Error);
+        Assert.Equal(hungView1.Error, hungView2.Error);
+        Assert.Equal(1, hung.GetItemCallsAfterHang);
+    }
+
+    [Fact]
+    public async Task CallerCancellationPropagatesFromGetAsync()
+    {
+        _options.DownloaderQueryTimeoutSeconds = 30;
+        var hung = new HangingDownloader(DownloadProviders.Slskd, Protocol.Soulseek);
+        var service = new JobService(
+            new DownloaderResolver([_downloader, hung]),
+            _rules,
+            _store,
+            new JobTransitions(_store, _events),
+            _fs,
+            new StaticOptions<JobOptions>(_options),
+            _time,
+            NullLogger<JobService>.Instance);
+
+        var slskdReq = Request() with { Payload = new SoulseekPayload("alice", "album1", [new("a.mp3", 100)]), Title = "Album 1" };
+        var started = await service.StartAsync(slskdReq, CancellationToken.None);
+
+        hung.HangOnGetItem = true;
+        using var callerCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.GetAsync(started.Job.JobId, callerCts.Token));
+    }
+
+    [Fact]
+    public async Task MetadataPersistsAndDrivesForecastRule()
+    {
+        _rules.Yaml = """
+            rules:
+              - name: curated
+                condition: "SourceId == \"e-hentai\" && Language == \"en\" && Rating >= 4.5 && Meta.scanGroup.StartsWith(\"Team\")"
+                path: /data/media/curated
+              - name: movies
+                condition: "Category == Movies"
+                path: /data/media/movies
+            """;
+
+        var metadata = new Dictionary<string, string>
+        {
+            ["language"] = "en",
+            ["rating"] = "4.8",
+            ["scanGroup"] = "Team Alpha",
+        };
+
+        var started = await _service.StartAsync(
+            Request() with { SourceId = "e-hentai", Metadata = metadata },
+            CancellationToken.None);
+
+        Assert.Equal("curated", started.Rule);
+        Assert.Equal(Path.Combine("/data/media/curated", "Movie (2019)"), started.ExpectedPath);
+
+        var reloaded = await _store.GetAsync(started.Job.Releases[0].Id, CancellationToken.None);
+        Assert.NotNull(reloaded);
+        Assert.NotNull(reloaded!.Metadata);
+        Assert.Equal("en", reloaded.Metadata!["language"]);
+        Assert.Equal("4.8", reloaded.Metadata["rating"]);
+        Assert.Equal("Team Alpha", reloaded.Metadata["scanGroup"]);
+    }
+
+    private sealed class HangingDownloader(string provider, Protocol protocol) : IDownloader
+    {
+        private int _callsAfterHang;
+        public bool HangOnGetItem { get; set; }
+        public int GetItemCallsAfterHang => Volatile.Read(ref _callsAfterHang);
+        public string Provider => provider;
+        public Protocol Protocol => protocol;
+
+        public string GetItemRef(DownloadPayload payload) =>
+            payload is SoulseekPayload s ? $"{s.Username}/{s.Directory}" : "ref";
+
+        public Task<IReadOnlyList<DownloadItem>> GetItemsAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<DownloadItem>>([]);
+
+        public async Task<DownloadItem?> GetItemAsync(string itemRef, CancellationToken ct)
+        {
+            if (HangOnGetItem)
+            {
+                Interlocked.Increment(ref _callsAfterHang);
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            }
+
+            return FakeDownloader.Item(itemRef, DownloadState.Queued);
+        }
+
+        public Task<string> AddAsync(DownloadPayload payload, FileSelection selection, AddOptions options, CancellationToken ct) =>
+            Task.FromResult(GetItemRef(payload));
+
+        public Task CancelAsync(string itemRef, CancellationToken ct) => Task.CompletedTask;
+
+        public Task<string?> GetDownloadDirectoryAsync(AddOptions options, CancellationToken ct) =>
+            Task.FromResult<string?>("/data/downloads");
+
+        public Task<IReadOnlyList<string>> GetDownloadDirectoriesAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<string>>(["/data/downloads"]);
+    }
 }

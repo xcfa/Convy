@@ -53,7 +53,14 @@ public sealed record OpdsFile(string Name, string Url, long? Size, bool Unzip, i
 /// <param name="Title">The release's name: the archive is <c>&lt;Title&gt;.cbz</c> (unsafe characters replaced).</param>
 /// <param name="PageCount">How many pages the source announced, when known.</param>
 /// <param name="InfoUrl">The release's page on the site, for the job's origin; <c>null</c> when there is none.</param>
-public sealed record GalleryPayload(string SourceId, string ContentId, string Title, int? PageCount = null, string? InfoUrl = null)
+/// <param name="Metadata">Flat source metadata properties for routing rules; <c>null</c> when none.</param>
+public sealed record GalleryPayload(
+    string SourceId,
+    string ContentId,
+    string Title,
+    int? PageCount = null,
+    string? InfoUrl = null,
+    IReadOnlyDictionary<string, string>? Metadata = null)
     : DownloadPayload(Protocol.Gallery);
 
 /// <summary>A remote Soulseek file.</summary>

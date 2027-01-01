@@ -28,6 +28,10 @@ public sealed class CategoryOptions
     /// <summary>Source ids in priority order; all active sources by name when omitted.</summary>
     public List<string>? Sources { get; set; }
 
+    /// <summary>Optional quality and selection preferences for this category, surfaced via MCP prompts.</summary>
+    [ConfigurationKeyName("preferences")]
+    public string? Preferences { get; set; }
+
     /// <summary>
     /// What the category tells each source, by the source's or its provider's id: lists of values by key, as the
     /// source documents them (<c>options.prowlarr.categories: [3000]</c>, <c>options.slskd.extensions: [flac, mp3]</c>).

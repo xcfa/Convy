@@ -31,6 +31,8 @@ public sealed class SearchService
     private readonly IOptionsMonitor<SearchOptions> _options;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<SearchService> _logger;
+    private readonly object _locksGate = new();
+    private readonly Dictionary<string, RefCountedLock> _searchLocks = new(StringComparer.Ordinal);
 
     public SearchService(
         CategoryCatalog catalog,
@@ -54,22 +56,30 @@ public sealed class SearchService
     /// <param name="categoryId">Category id.</param>
     /// <param name="queries">Variants of the title (spelling, dashes, original title).</param>
     /// <param name="sourceIds">Sources to search instead of the category's list.</param>
+    /// <param name="limit">Maximum results in this page (clamped to <c>[1, MaxResults]</c>).</param>
+    /// <param name="progress">Optional progress receiver invoked as each source finishes.</param>
     /// <param name="cancellationToken">Cancellation of the request.</param>
     public async Task<SearchResponse> StartAsync(
         string categoryId,
         IReadOnlyList<string>? queries,
         IReadOnlyList<string>? sourceIds,
-        CancellationToken cancellationToken)
+        int? limit = null,
+        IProgress<OperationProgress>? progress = null,
+        CancellationToken cancellationToken = default)
     {
         var category = _catalog.Get(categoryId);
         var options = _options.CurrentValue;
         var variants = NormalizeQueries(queries, options.MaxQueryVariants);
+        var pageSize = ClampLimit(limit, options.MaxResults);
 
         var all = await _registry.GetSourcesAsync(cancellationToken).ConfigureAwait(false);
         var (selected, rejected) = SelectSources(category, sourceIds, all);
         if (selected.Count == 0 && rejected.Count == 0)
         {
-            throw new ConvyRequestException($"No source is available for category '{category.Id}'.");
+            throw new ConvyRequestException(
+                ConvyErrorCode.NoSources,
+                $"No source is available for category '{category.Id}'.",
+                new Dictionary<string, object?> { ["category"] = category.Id });
         }
 
         await _cache.PurgeExpiredAsync(cancellationToken).ConfigureAwait(false);
@@ -83,29 +93,93 @@ public sealed class SearchService
             _timeProvider.GetUtcNow() + TimeSpan.FromHours(options.CacheTtlHours));
         await _cache.CreateSessionAsync(session, cancellationToken).ConfigureAwait(false);
 
-        var response = await RunBatchAsync(session, category, cancellationToken).ConfigureAwait(false);
+        var response = await RunBatchAsync(session, category, pageSize, requestedOffset: 0, progress, cancellationToken).ConfigureAwait(false);
 
         // Sources the agent asked for that do not exist (or are disabled) are reported, not hidden.
         var unknown = rejected.Select(id => new SourceSearchStatusDto(id, "error", 0, "Unknown or disabled source."));
         return response with { Sources = response.Sources.Concat(unknown).ToList() };
     }
 
-    /// <summary>Runs the next batch of sources of a search.</summary>
-    public async Task<SearchResponse> NextAsync(string searchId, CancellationToken cancellationToken)
+    /// <summary>
+    /// Pages through cached results of an earlier search, or runs its next batch of sources.
+    /// Concurrent calls for the same <paramref name="searchId"/> are serialized and guarded by
+    /// an atomic CAS update on <see cref="SearchSession.NextSourceIndex"/>.
+    /// </summary>
+    public async Task<SearchResponse> NextAsync(
+        string searchId,
+        int? offset = null,
+        int? limit = null,
+        IProgress<OperationProgress>? progress = null,
+        CancellationToken cancellationToken = default)
     {
+        if (offset is < 0)
+        {
+            throw new ConvyRequestException(
+                ConvyErrorCode.InvalidArgument,
+                "offset must be 0 or greater.",
+                new Dictionary<string, object?> { ["offset"] = offset });
+        }
+
+        await using var _ = await AcquireSearchLockAsync(searchId, cancellationToken).ConfigureAwait(false);
+
         var session = await _cache.GetSessionAsync(searchId, cancellationToken).ConfigureAwait(false)
-                      ?? throw new ConvyRequestException($"Search '{searchId}' is unknown or expired; start a new search.");
+                      ?? throw new ConvyRequestException(
+                          ConvyErrorCode.Expired,
+                          $"Search '{searchId}' is unknown or expired; start a new search.",
+                          new Dictionary<string, object?> { ["search_id"] = searchId });
+
+        var options = _options.CurrentValue;
+        var pageSize = ClampLimit(limit, options.MaxResults);
+        var cached = RankCached(await _cache.GetSessionResultsAsync(session.Id, cancellationToken).ConfigureAwait(false), session);
+
+        if (offset is { } requestedOffset && requestedOffset < cached.Count)
+        {
+            var slice = cached.Skip(requestedOffset).Take(pageSize).ToList();
+            int? nextOffset = requestedOffset + slice.Count < cached.Count ? requestedOffset + slice.Count : null;
+            var hasMoreSources = session.NextSourceIndex < session.Sources.Count;
+            var hasMore = nextOffset is not null || hasMoreSources;
+            var note = BuildPaginationNote(slice.Count, cached.Count, requestedOffset, nextOffset, hasMoreSources);
+
+            return new SearchResponse(
+                session.Id,
+                slice.Select(ToDto).ToList(),
+                [],
+                slice.Count,
+                cached.Count,
+                requestedOffset,
+                nextOffset,
+                hasMore,
+                hasMoreSources,
+                note);
+        }
 
         if (session.NextSourceIndex >= session.Sources.Count)
         {
-            return new SearchResponse(session.Id, [], [], 0, 0, HasMore: false, "Every source of this search has been searched.");
+            var finalOffset = offset ?? cached.Count;
+            return new SearchResponse(
+                session.Id,
+                [],
+                [],
+                0,
+                cached.Count,
+                finalOffset,
+                null,
+                HasMore: false,
+                HasMoreSources: false,
+                "Every source of this search has been searched.");
         }
 
         var category = _catalog.Get(session.Category);
-        return await RunBatchAsync(session, category, cancellationToken).ConfigureAwait(false);
+        return await RunBatchAsync(session, category, pageSize, offset, progress, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<SearchResponse> RunBatchAsync(SearchSession session, Category category, CancellationToken cancellationToken)
+    private async Task<SearchResponse> RunBatchAsync(
+        SearchSession session,
+        Category category,
+        int pageSize,
+        int? requestedOffset,
+        IProgress<OperationProgress>? progress,
+        CancellationToken cancellationToken)
     {
         var options = _options.CurrentValue;
         var batchSize = Math.Max(1, options.BatchSize);
@@ -115,64 +189,106 @@ public sealed class SearchService
         var nextIndex = session.NextSourceIndex + batch.Count;
 
         var available = await _registry.GetSourcesAsync(cancellationToken).ConfigureAwait(false);
-        var searches = new List<Task<QueryOutcome>>();
-        var statuses = new List<SourceSearchStatusDto>();
+        var totalSources = batch.Count;
+        var completedSources = 0;
+
+        if (totalSources > 0)
+        {
+            ReportProgress(progress, 0, totalSources, $"Searching {totalSources} source(s)...");
+        }
+
+        var sourceTasks = new List<Task<(SourceSearchStatusDto Status, IReadOnlyList<QueryOutcome> Outcomes)>>(batch.Count);
 
         foreach (var sourceId in batch)
         {
             var source = available.FirstOrDefault(s => string.Equals(s.Id, sourceId, StringComparison.OrdinalIgnoreCase));
             if (source is null)
             {
-                statuses.Add(new SourceSearchStatusDto(sourceId, "error", 0, "The source is no longer available."));
+                var missingStatus = new SourceSearchStatusDto(sourceId, "error", 0, "The source is no longer available.");
+                var done = Interlocked.Increment(ref completedSources);
+                ReportProgress(progress, done, totalSources, $"{sourceId}: unavailable");
+                sourceTasks.Add(Task.FromResult((missingStatus, (IReadOnlyList<QueryOutcome>)[])));
                 continue;
             }
 
-            for (var q = 0; q < session.Queries.Count; q++)
-            {
-                searches.Add(SearchOneAsync(
-                    source, new SearchRequest(session.Queries[q], category.SearchSettings), q, source.Timeout ?? timeout, cancellationToken));
-            }
+            sourceTasks.Add(SearchSourceAsync(source, session.Queries, category, timeout, progress, totalSources, () => Interlocked.Increment(ref completedSources), cancellationToken));
         }
 
-        var outcomes = await Task.WhenAll(searches).ConfigureAwait(false);
+        var batchResults = await Task.WhenAll(sourceTasks).ConfigureAwait(false);
+        var statuses = batchResults.Select(r => r.Status).ToList();
+        var outcomes = batchResults.SelectMany(r => r.Outcomes).ToList();
 
-        foreach (var group in outcomes.GroupBy(o => o.Source.Id))
+        var (newResults, previousCount, updated) = await MergeAsync(session, outcomes, cancellationToken).ConfigureAwait(false);
+
+        var advanced = await _cache.TryAdvanceSessionAsync(session.Id, session.NextSourceIndex, nextIndex, cancellationToken).ConfigureAwait(false);
+        if (!advanced)
         {
-            var status = Summarize(group.Key, group.ToList());
-            _health.Report(status.Id, status.Status, status.Message);
-            statuses.Add(status);
+            throw new ConvyRequestException(
+                ConvyErrorCode.SearchBusy,
+                $"Search '{session.Id}' was advanced concurrently; retry search_next.",
+                new Dictionary<string, object?> { ["search_id"] = session.Id });
         }
 
-        // Keep the batch order in the status list.
-        statuses = statuses.OrderBy(s => batch.FindIndex(id => string.Equals(id, s.Id, StringComparison.OrdinalIgnoreCase))).ToList();
+        await _cache.SaveResultsAsync(newResults.Concat(updated).ToList(), cancellationToken).ConfigureAwait(false);
 
-        var (shown, total, updated) = await MergeAsync(session, outcomes, cancellationToken).ConfigureAwait(false);
-        await _cache.SaveResultsAsync(shown.Concat(updated).ToList(), cancellationToken).ConfigureAwait(false);
-        await _cache.UpdateSessionAsync(session.Id, nextIndex, cancellationToken).ConfigureAwait(false);
-
-        var note = shown.Count < total
-            ? $"Showing {shown.Count} of {total} results; the rest were dropped. Narrow the queries to see others."
-            : null;
+        var total = previousCount + newResults.Count;
+        var pageOffset = requestedOffset ?? previousCount;
+        var skipInNew = Math.Max(0, pageOffset - previousCount);
+        var page = newResults.Skip(skipInNew).Take(pageSize).ToList();
+        int? nextOffset = pageOffset + page.Count < total ? pageOffset + page.Count : null;
+        var hasMoreSources = nextIndex < session.Sources.Count;
+        var hasMore = nextOffset is not null || hasMoreSources;
+        var note = BuildPaginationNote(page.Count, total, pageOffset, nextOffset, hasMoreSources);
 
         return new SearchResponse(
             session.Id,
-            shown.Select(ToDto).ToList(),
+            page.Select(ToDto).ToList(),
             statuses,
-            shown.Count,
+            page.Count,
             total,
-            HasMore: nextIndex < session.Sources.Count,
+            pageOffset,
+            nextOffset,
+            hasMore,
+            hasMoreSources,
             note);
+    }
+
+    private async Task<(SourceSearchStatusDto Status, IReadOnlyList<QueryOutcome> Outcomes)> SearchSourceAsync(
+        IContentSource source,
+        IReadOnlyList<string> queries,
+        Category category,
+        TimeSpan defaultTimeout,
+        IProgress<OperationProgress>? progress,
+        int totalSources,
+        Func<int> incrementCompleted,
+        CancellationToken cancellationToken)
+    {
+        var queryTasks = new List<Task<QueryOutcome>>(queries.Count);
+        for (var q = 0; q < queries.Count; q++)
+        {
+            queryTasks.Add(SearchOneAsync(
+                source, new SearchRequest(queries[q], category.SearchSettings), q, source.Timeout ?? defaultTimeout, cancellationToken));
+        }
+
+        var outcomes = await Task.WhenAll(queryTasks).ConfigureAwait(false);
+        var status = Summarize(source.Id, outcomes);
+        _health.Report(status.Id, status.Status, status.Message);
+
+        var completed = incrementCompleted();
+        ReportProgress(progress, completed, totalSources, $"{source.Name}: {status.Status} ({status.Results} result(s))");
+        return (status, outcomes);
     }
 
     /// <summary>
     /// Merges the batch's findings: one result per identity (info hash, user + folder),
-    /// carrying every source and query variant that found it. Results already shown by an
-    /// earlier step of the same search are not shown again; they only gain the new sources.
+    /// carrying every source and query variant that found it. Results already cached by an
+    /// earlier step of the same search are not repeated; they only gain the new sources.
+    /// Every newly discovered ranked result is preserved for result-level pagination.
     /// </summary>
-    private async Task<(List<CachedResult> Shown, int Total, List<CachedResult> Updated)> MergeAsync(
+    private async Task<(List<CachedResult> NewResults, int PreviousCount, List<CachedResult> Updated)> MergeAsync(
         SearchSession session, IReadOnlyList<QueryOutcome> outcomes, CancellationToken cancellationToken)
     {
-        // Concurrent steps of one search may have stored the same identity twice; keep one.
+        // Deduplicate any duplicate cached rows by DedupKey; keep first.
         var previous = (await _cache.GetSessionResultsAsync(session.Id, cancellationToken).ConfigureAwait(false))
             .GroupBy(r => r.DedupKey, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
@@ -214,19 +330,16 @@ public sealed class SearchService
             }
         }
 
-        var options = _options.CurrentValue;
         var expiresAt = session.ExpiresAt;
         var ranked = merged.Values
             .OrderBy(c => c.Priority)
             .ThenByDescending(c => Rank(c.Availability))
-            .ToList();
-
-        var shown = ranked
-            .Take(Math.Max(1, options.MaxResults))
+            .ThenBy(c => c.Title, StringComparer.Ordinal)
+            .ThenBy(c => c.Key, StringComparer.Ordinal)
             .Select(c => c.ToResult(session.Id, expiresAt))
             .ToList();
 
-        return (shown, ranked.Count, updated.Values.ToList());
+        return (ranked, previous.Count, updated.Values.ToList());
     }
 
     private async Task<QueryOutcome> SearchOneAsync(
@@ -314,7 +427,9 @@ public sealed class SearchService
 
         return variants.Count > 0
             ? variants
-            : throw new ConvyRequestException("queries must contain at least one non-empty title variant.");
+            : throw new ConvyRequestException(
+                ConvyErrorCode.InvalidArgument,
+                "queries must contain at least one non-empty title variant.");
     }
 
     /// <summary>
@@ -366,9 +481,130 @@ public sealed class SearchService
         r.Title,
         r.SizeBytes,
         r.FileCount,
-        new AvailabilityDto(r.Availability.Seeders, r.Availability.Leechers, r.Availability.FreeUploadSlot,
-            r.Availability.QueueLength, r.Availability.UploadSpeed),
+        ToAvailabilityDto(r.Availability),
         r.MatchedQueries);
+
+    private static AvailabilityDto? ToAvailabilityDto(Availability a) =>
+        a.Seeders is null && a.Leechers is null && a.FreeUploadSlot is null && a.QueueLength is null && a.UploadSpeed is null
+            ? null
+            : new AvailabilityDto(a.Seeders, a.Leechers, a.FreeUploadSlot, a.QueueLength, a.UploadSpeed);
+
+    private static int ClampLimit(int? limit, int maxResults)
+    {
+        var max = Math.Max(1, maxResults);
+        return Math.Clamp(limit ?? max, 1, max);
+    }
+
+    private static string? BuildPaginationNote(int shown, int total, int offset, int? nextOffset, bool hasMoreSources)
+    {
+        if (nextOffset is not null)
+        {
+            return $"Showing {shown} of {total} results (offset {offset}); call search_next with offset {nextOffset} for more.";
+        }
+
+        return null;
+    }
+
+    private static List<CachedResult> RankCached(IReadOnlyList<CachedResult> cached, SearchSession session)
+    {
+        var priority = session.Sources
+            .Select((id, index) => (id, index))
+            .ToDictionary(x => x.id, x => x.index, StringComparer.OrdinalIgnoreCase);
+
+        int MinPriority(CachedResult r) =>
+            r.Sources.Count == 0
+                ? priority.GetValueOrDefault(r.SourceId, int.MaxValue)
+                : r.Sources.Min(s => priority.GetValueOrDefault(s, int.MaxValue));
+
+        return cached
+            .GroupBy(r => r.DedupKey, StringComparer.Ordinal)
+            .Select(g => g.First())
+            .OrderBy(MinPriority)
+            .ThenByDescending(r => Rank(r.Availability))
+            .ThenBy(r => r.Title, StringComparer.Ordinal)
+            .ThenBy(r => r.DedupKey, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static void ReportProgress(IProgress<OperationProgress>? progress, double value, double? total, string? message)
+    {
+        if (progress is null)
+        {
+            return;
+        }
+
+        try
+        {
+            progress.Report(new OperationProgress(value, total, message));
+        }
+        catch
+        {
+            // Progress reporting must never fail the search.
+        }
+    }
+
+    private async ValueTask<IAsyncDisposable> AcquireSearchLockAsync(string searchId, CancellationToken cancellationToken)
+    {
+        RefCountedLock entry;
+        lock (_locksGate)
+        {
+            if (!_searchLocks.TryGetValue(searchId, out entry!))
+            {
+                entry = new RefCountedLock();
+                _searchLocks[searchId] = entry;
+            }
+
+            entry.RefCount++;
+        }
+
+        try
+        {
+            await entry.Semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            ReleaseLockReference(searchId, entry);
+            throw;
+        }
+
+        return new LockReleaser(this, searchId, entry);
+    }
+
+    private void ReleaseLockReference(string searchId, RefCountedLock entry)
+    {
+        lock (_locksGate)
+        {
+            entry.RefCount--;
+            if (entry.RefCount == 0)
+            {
+                _searchLocks.Remove(searchId);
+                entry.Semaphore.Dispose();
+            }
+        }
+    }
+
+    private sealed class RefCountedLock
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+        public int RefCount { get; set; }
+    }
+
+    private sealed class LockReleaser(SearchService owner, string searchId, RefCountedLock entry) : IAsyncDisposable
+    {
+        private bool _disposed;
+
+        public ValueTask DisposeAsync()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                entry.Semaphore.Release();
+                owner.ReleaseLockReference(searchId, entry);
+            }
+
+            return ValueTask.CompletedTask;
+        }
+    }
 
     private sealed record QueryOutcome(
         IContentSource Source, int QueryIndex, IReadOnlyList<ContentInfo> Results, SourceSearchStatus Status, string? Message);
@@ -393,6 +629,7 @@ public sealed class SearchService
         }
 
         public string Key { get; }
+        public string Title => _content.Title;
         public int Priority { get; }
         public Availability Availability { get; private set; }
 
@@ -421,6 +658,9 @@ public sealed class SearchService
             SourceId = _source.Id,
             InfoUrl = _content.InfoUrl,
             ContentId = _content.ContentId,
+            Properties = _content.Properties is { Count: > 0 }
+                ? new Dictionary<string, string>(_content.Properties, StringComparer.Ordinal)
+                : null,
             ExpiresAt = expiresAt,
         };
     }

@@ -26,7 +26,10 @@ public static class FileTree
 
         if (directory is not null && scope.Count == 0)
         {
-            throw new ConvyRequestException($"There is no directory '{path}' in this result.");
+            throw new ConvyRequestException(
+                ConvyErrorCode.NotFound,
+                $"There is no directory '{path}' in this result.",
+                new Dictionary<string, object?> { ["path"] = path });
         }
 
         IReadOnlyList<FileEntryDto> entries;
@@ -147,7 +150,9 @@ public static class FileSelector
 
         return result.Count > 0
             ? result
-            : throw new ConvyRequestException("The include/exclude patterns select no file.");
+            : throw new ConvyRequestException(
+                ConvyErrorCode.FileSelectionEmpty,
+                "The include/exclude patterns select no file.");
     }
 
     /// <summary>A case-insensitive matcher for one pattern relative to the result root.</summary>
@@ -162,7 +167,10 @@ public static class FileSelector
     {
         if (string.IsNullOrWhiteSpace(pattern))
         {
-            throw new ConvyRequestException($"An {kind} pattern is empty.");
+            throw new ConvyRequestException(
+                ConvyErrorCode.InvalidArgument,
+                $"An {kind} pattern is empty.",
+                new Dictionary<string, object?> { ["kind"] = kind });
         }
 
         var matcher = CreateMatcher(pattern);
@@ -170,6 +178,9 @@ public static class FileSelector
 
         return matches.Count > 0
             ? matches
-            : throw new ConvyRequestException($"The {kind} pattern '{pattern}' matches no file of this result.");
+            : throw new ConvyRequestException(
+                ConvyErrorCode.FileSelectionEmpty,
+                $"The {kind} pattern '{pattern}' matches no file of this result.",
+                new Dictionary<string, object?> { ["kind"] = kind, ["pattern"] = pattern });
     }
 }

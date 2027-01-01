@@ -11,7 +11,8 @@ public sealed record Category(
     string? PathHint,
     string? ClientCategory,
     IReadOnlyList<string>? Sources,
-    CategorySearchSettings SearchSettings);
+    CategorySearchSettings SearchSettings,
+    string? Preferences = null);
 
 /// <summary>
 /// The configured categories. The configuration is reloaded when the file changes; a
@@ -44,10 +45,14 @@ public sealed class CategoryCatalog : IDisposable
             return category;
         }
 
-        var available = _current.Count == 0
+        var availableList = _current.Keys.Order(StringComparer.Ordinal).ToList();
+        var available = availableList.Count == 0
             ? "none are configured (check the categories section of configuration.yml)"
-            : string.Join(", ", _current.Keys.Order(StringComparer.Ordinal));
-        throw new ConvyRequestException($"Unknown category '{id}'. Available categories: {available}.");
+            : string.Join(", ", availableList);
+        throw new ConvyRequestException(
+            ConvyErrorCode.UnknownCategory,
+            $"Unknown category '{id}'. Available categories: {available}.",
+            new Dictionary<string, object?> { ["category"] = id, ["available"] = availableList });
     }
 
     public void Dispose() => _subscription?.Dispose();
@@ -69,7 +74,8 @@ public sealed class CategoryCatalog : IDisposable
                         v => v.Key,
                         v => (IReadOnlyList<string>)v.Value.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()).ToList(),
                         StringComparer.OrdinalIgnoreCase),
-                    StringComparer.OrdinalIgnoreCase)));
+                    StringComparer.OrdinalIgnoreCase)),
+                string.IsNullOrWhiteSpace(value.Preferences) ? null : value.Preferences.Trim());
         }
 
         if (categories.Count == 0 && _current.Count == 0)
