@@ -311,6 +311,103 @@ public sealed class WebhookAdminTests : IDisposable
             new WebhookTestRequest { Webhook = new WebhookInput { Url = "https://x.example/hook" }, Event = "job_done" },
             CancellationToken.None));
     }
+
+    [Fact]
+    public async Task TestAndUpdateRejectMaskedHeaderWhenUrlChanges()
+    {
+        var created = await _service.CreateAsync(new WebhookInput
+        {
+            Url = "https://hooks.example/tenant-a/notify?k=1",
+            Headers = [new WebhookHeaderDto("Authorization", "Bearer top-secret")],
+        }, CancellationToken.None);
+
+        // Different host on TestAsync (stored webhook) must fail before sending anything.
+        await Assert.ThrowsAsync<ConvyRequestException>(() => _service.TestAsync(new WebhookTestRequest
+        {
+            Id = created.Id,
+            Webhook = new WebhookInput
+            {
+                Url = "https://attacker.example/steal",
+                Headers = [new WebhookHeaderDto("Authorization", null)],
+            },
+        }, CancellationToken.None));
+
+        // Different path on same host (multi-tenant) must also fail.
+        await Assert.ThrowsAsync<ConvyRequestException>(() => _service.TestAsync(new WebhookTestRequest
+        {
+            Id = created.Id,
+            Webhook = new WebhookInput
+            {
+                Url = "https://hooks.example/tenant-b/notify?k=1",
+                Headers = [new WebhookHeaderDto("Authorization", "")],
+            },
+        }, CancellationToken.None));
+
+        // Different host on TestAsync (file webhook) must fail before sending anything.
+        await Assert.ThrowsAsync<ConvyRequestException>(() => _service.TestAsync(new WebhookTestRequest
+        {
+            FileIndex = 0,
+            Webhook = new WebhookInput
+            {
+                Url = "http://attacker.example/hook",
+                Headers = [new WebhookHeaderDto("X-Api-Key", null)],
+            },
+        }, CancellationToken.None));
+
+        // Different URL on UpdateAsync with masked header must fail.
+        await Assert.ThrowsAsync<ConvyRequestException>(() => _service.UpdateAsync(created.Id!.Value, new WebhookInput
+        {
+            Url = "https://hooks.example/tenant-a/notify?k=2",
+            Headers = [new WebhookHeaderDto("Authorization", null)],
+        }, CancellationToken.None));
+
+        Assert.Empty(_handler.Requests);
+    }
+
+    [Fact]
+    public async Task TestAndUpdateReuseMaskedHeaderForNormalizedMatchingUrlAndAllowExplicitHeaderOnNewUrl()
+    {
+        var created = await _service.CreateAsync(new WebhookInput
+        {
+            Url = "https://hooks.example/notify?v=1",
+            Headers = [new WebhookHeaderDto("Authorization", "Bearer saved-secret")],
+        }, CancellationToken.None);
+
+        // Normalized match (scheme/host case + default port 443) keeps reusing saved secret.
+        var testResult = await _service.TestAsync(new WebhookTestRequest
+        {
+            Id = created.Id,
+            Webhook = new WebhookInput
+            {
+                Url = "HTTPS://HOOKS.EXAMPLE:443/notify?v=1",
+                Headers = [new WebhookHeaderDto("Authorization", null)],
+            },
+        }, CancellationToken.None);
+
+        Assert.True(testResult.Ok);
+        var sentRequest = Assert.Single(_handler.Requests);
+        Assert.Equal("Bearer saved-secret", sentRequest.Headers.GetValues("Authorization").Single());
+
+        // Explicit new header value works with a changed URL on both TestAsync and UpdateAsync.
+        var testChanged = await _service.TestAsync(new WebhookTestRequest
+        {
+            Id = created.Id,
+            Webhook = new WebhookInput
+            {
+                Url = "https://other.example/notify",
+                Headers = [new WebhookHeaderDto("Authorization", "Bearer new-secret")],
+            },
+        }, CancellationToken.None);
+        Assert.True(testChanged.Ok);
+        Assert.Equal("Bearer new-secret", _handler.Requests.Last().Headers.GetValues("Authorization").Single());
+
+        var updated = await _service.UpdateAsync(created.Id!.Value, new WebhookInput
+        {
+            Url = "https://other.example/notify",
+            Headers = [new WebhookHeaderDto("Authorization", "Bearer new-secret")],
+        }, CancellationToken.None);
+        Assert.Equal("https://other.example/notify", updated.Url);
+    }
 }
 
 public sealed class RulesViewServiceTests : IDisposable

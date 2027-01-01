@@ -20,10 +20,12 @@ namespace Convy.Configuration;
 public sealed class DbConfigurationProvider : ConfigurationProvider
 {
     private readonly string _connectionString;
+    private readonly SqlitePragmaConnectionInterceptor _pragmaInterceptor;
 
-    public DbConfigurationProvider(string connectionString)
+    public DbConfigurationProvider(string connectionString, SqlitePragmaConnectionInterceptor? pragmaInterceptor = null)
     {
         _connectionString = connectionString;
+        _pragmaInterceptor = pragmaInterceptor ?? new SqlitePragmaConnectionInterceptor();
     }
 
     /// <summary>
@@ -45,6 +47,7 @@ public sealed class DbConfigurationProvider : ConfigurationProvider
         {
             var options = new DbContextOptionsBuilder<SettingsDbContext>()
                 .UseSqlite(_connectionString)
+                .AddInterceptors(_pragmaInterceptor)
                 .Options;
 
             await using var db = new SettingsDbContext(options);

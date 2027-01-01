@@ -293,6 +293,19 @@ public sealed class JobServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SingleReleaseDownloaderFailureThrowsConvyRequestExceptionWithMessage()
+    {
+        _downloader.OnAdd = _ => throw new InvalidOperationException("qBittorrent rejected torrent");
+
+        var ex = await Assert.ThrowsAsync<ConvyRequestException>(
+            () => _service.StartAsync(Request(), CancellationToken.None));
+
+        Assert.Equal(ConvyErrorCode.DownloaderError, ex.Code);
+        Assert.Contains("qBittorrent rejected torrent", ex.Message);
+        Assert.Empty(_events.Changes);
+    }
+
+    [Fact]
     public async Task CancelStopsEveryUnfinishedReleaseWithOneEvent()
     {
         var started = await _service.StartAsync([Release("abc", "One"), Release("def", "Two")], CancellationToken.None);

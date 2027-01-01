@@ -39,17 +39,19 @@ Do not hardcode categories, rules, limits or quality preferences. Load them live
    show, not one episode. For books (OPDS): include the author's surname as a variant; searches
    may take up to two minutes (progress notifications keep the request alive).
 3. **Read and paginate results.**
-   - `sources[].status`: `ok` / `empty` are normal; `timeout`, `auth_failed`, `error` mean a
-     source did not answer. Mention it briefly if it may hide the release.
+   - `sources[].status`: `ok` / `empty` are normal; `timeout`, `auth_failed`, `challenge`, `error`
+     mean a source did not answer (`challenge` may include `challenge_url` and `challenge_id`
+     when a bot check or captcha is required). Mention it briefly if it may hide the release.
    - `offset`, `next_offset`, `total`: if `next_offset` is non-null, more cached results exist
      for the current batch — call `search_next(search_id, offset: next_offset, limit?)`.
    - `has_more_sources: true`: call `search_next(search_id)` (without `offset`, or after
      exhausting cached pages) to query the next batch of sources.
    - `has_more` is `true` whenever `next_offset != null || has_more_sources`.
 4. **Choose a release.** Follow the live preferences from `convy_release_selection(category)` /
-   `convy_media_guide`. Inspect `title`, `size_bytes`, `file_count` and `availability` (omitted
+   `convy_media_guide`. Inspect `title`, `size_bytes`, `file_count`, `availability` (omitted
    when unavailable: torrents have `seeders`/`leechers`; Soulseek has `free_slot`,
-   `queue_length`, `speed_bytes_per_sec`). Avoid 0-seeder torrents. If no release satisfies the
+   `queue_length`, `speed_bytes_per_sec`), and `properties` (optional source metadata when
+   present). Avoid 0-seeder torrents. If no release satisfies the
    user's preferences, show the closest options and ask rather than downgrading silently.
    - **Books (OPDS):** Convy picks EPUB (falling back to FB2); use `include: ["*.mobi"]` for
      another format.

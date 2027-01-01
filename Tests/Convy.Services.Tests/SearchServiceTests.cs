@@ -439,11 +439,68 @@ public sealed class SearchServiceTests : IDisposable
         var response = await service.StartAsync("music", ["q"], null, cancellationToken: CancellationToken.None);
 
         var shown = Assert.Single(response.Results);
+        Assert.NotNull(shown.Properties);
+        Assert.Equal("en", shown.Properties!["language"]);
+        Assert.Equal("full color, english", shown.Properties["tags"]);
+        Assert.Equal("value", shown.Properties["custom"]);
+
         var cached = await _cache.GetResultAsync(shown.Id, CancellationToken.None);
         Assert.NotNull(cached);
         Assert.NotNull(cached!.Properties);
         Assert.Equal("en", cached.Properties!["language"]);
         Assert.Equal("full color, english", cached.Properties["tags"]);
         Assert.Equal("value", cached.Properties["custom"]);
+
+        // Paged read from cache preserves properties too.
+        var paged = await service.NextAsync(response.SearchId, offset: 0, cancellationToken: CancellationToken.None);
+        var pagedItem = Assert.Single(paged.Results);
+        Assert.NotNull(pagedItem.Properties);
+        Assert.Equal("en", pagedItem.Properties!["language"]);
+    }
+
+    [Fact]
+    public async Task SearchOmitsPropertiesInDtoAndJsonWhenEmpty()
+    {
+        _a.Results["q"] = [FakeSource.Content("Plain Release")];
+
+        var service = Create("prowlarr:1");
+        var response = await service.StartAsync("music", ["q"], null, cancellationToken: CancellationToken.None);
+
+        var shown = Assert.Single(response.Results);
+        Assert.Null(shown.Properties);
+        var json = System.Text.Json.JsonSerializer.Serialize(shown);
+        Assert.DoesNotContain("\"properties\"", json);
+    }
+
+    [Fact]
+    public async Task ChallengeErrorMapsToChallengeStatusWithChallengeUrlAndId()
+    {
+        _a.Failure = new SourceException(SourceErrorKind.Challenge, "Cloudflare check required.")
+        {
+            ChallengeUrl = new Uri("https://example.test/challenge/abc"),
+            ChallengeId = "chk_abc",
+        };
+        _b.Results["q"] = [FakeSource.Content("Found")];
+
+        var service = Create("prowlarr:1", "prowlarr:2");
+        var response = await service.StartAsync("music", ["q"], null, cancellationToken: CancellationToken.None);
+
+        var challenged = Assert.Single(response.Sources, s => s.Id == "prowlarr:1");
+        Assert.Equal("challenge", challenged.Status);
+        Assert.Equal("Cloudflare check required.", challenged.Message);
+        Assert.Equal("https://example.test/challenge/abc", challenged.ChallengeUrl);
+        Assert.Equal("chk_abc", challenged.ChallengeId);
+
+        var challengedJson = System.Text.Json.JsonSerializer.Serialize(challenged);
+        Assert.Contains("\"challenge_url\":\"https://example.test/challenge/abc\"", challengedJson);
+        Assert.Contains("\"challenge_id\":\"chk_abc\"", challengedJson);
+
+        var ok = Assert.Single(response.Sources, s => s.Id == "prowlarr:2");
+        Assert.Equal("ok", ok.Status);
+        Assert.Null(ok.ChallengeUrl);
+        Assert.Null(ok.ChallengeId);
+        var okJson = System.Text.Json.JsonSerializer.Serialize(ok);
+        Assert.DoesNotContain("challenge_url", okJson);
+        Assert.DoesNotContain("challenge_id", okJson);
     }
 }

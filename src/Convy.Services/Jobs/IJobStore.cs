@@ -35,10 +35,18 @@ public interface IJobStore
     Task<IReadOnlyDictionary<JobStatus, int>> CountByStatusAsync(CancellationToken cancellationToken);
 
     /// <summary>
-    /// Releases that drive placement for the provider's items: every release that is not
-    /// cancelled, newest last. Terminal ones are included so re-emitted items keep their job context.
+    /// Active (non-terminal) releases that drive placement for the provider's items:
+    /// <c>Queued</c>, <c>Downloading</c>, <c>Stalled</c>, and <c>Placing</c>, newest last.
     /// </summary>
     Task<IReadOnlyList<JobRecord>> GetPlacementJobsAsync(string provider, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The newest non-cancelled release for each item in <paramref name="itemRefs"/>
+    /// belonging to <paramref name="provider"/>, including terminal (<c>Completed</c>/<c>Failed</c>)
+    /// releases.
+    /// </summary>
+    Task<IReadOnlyDictionary<string, JobRecord>> GetLatestByItemRefsAsync(
+        string provider, IReadOnlyCollection<string> itemRefs, CancellationToken cancellationToken);
 
     /// <summary>
     /// Saves <paramref name="updated"/> only if the stored status is still
