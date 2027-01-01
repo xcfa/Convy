@@ -1,3 +1,4 @@
+using Convy.Services.Downloaders.BuiltIn;
 using Convy.Services.Downloaders.Gallery;
 using Convy.Services.Downloads;
 using Convy.Services.Jobs;
@@ -19,6 +20,7 @@ public sealed class GalleryApiService
     private readonly JobService _jobs;
     private readonly IJobStore _jobStore;
     private readonly IDownloaderResolver _downloaders;
+    private readonly IGalleryDownloadLookup _lookup;
     private readonly IOptionsMonitor<GalleryOptions> _options;
     private readonly IOptionsMonitor<SearchOptions> _searchOptions;
 
@@ -28,6 +30,7 @@ public sealed class GalleryApiService
         JobService jobs,
         IJobStore jobStore,
         IDownloaderResolver downloaders,
+        IGalleryDownloadLookup lookup,
         IOptionsMonitor<GalleryOptions> options,
         IOptionsMonitor<SearchOptions> searchOptions)
     {
@@ -36,6 +39,7 @@ public sealed class GalleryApiService
         _jobs = jobs;
         _jobStore = jobStore;
         _downloaders = downloaders;
+        _lookup = lookup;
         _options = options;
         _searchOptions = searchOptions;
     }
@@ -210,13 +214,17 @@ public sealed class GalleryApiService
     private Task<GalleryDownload?> FindGalleryDownloadAsync(JobView view, CancellationToken cancellationToken)
     {
         var release = view.Job.Releases[0];
-        return release.Provider == DownloadProviders.Gallery
-            ? Downloader().FindAsync(release.ItemRef, cancellationToken)
-            : Task.FromResult<GalleryDownload?>(null);
+        if (release.Provider != DownloadProviders.Gallery)
+        {
+            return Task.FromResult<GalleryDownload?>(null);
+        }
+
+        _ = Downloader();
+        return _lookup.FindAsync(release.ItemRef, cancellationToken);
     }
 
     private static bool IsArchiveReady(GalleryDownload? download) =>
-        download is { State: GalleryDownloadState.Completed } && File.Exists(download.ArchivePath);
+        download is { State: BuiltInDownloadState.Completed } && File.Exists(download.ArchivePath);
 
     private async Task<IGallerySource> FindAsync(string sourceId, CancellationToken cancellationToken)
     {
@@ -224,8 +232,8 @@ public sealed class GalleryApiService
         return source as IGallerySource ?? throw new ApiException(404, $"There is no gallery source '{sourceId}'.");
     }
 
-    private GalleryDownloader Downloader() =>
-        _downloaders.FindByProvider(DownloadProviders.Gallery) as GalleryDownloader
+    private IDownloader Downloader() =>
+        _downloaders.FindByProvider(DownloadProviders.Gallery)
         ?? throw new ApiException(503, "Galleries cannot be downloaded: gallery.downloads_path is not set.");
 
     /// <summary>

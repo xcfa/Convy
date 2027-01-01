@@ -10,7 +10,7 @@ namespace Convy.Data.Entities
     /// </summary>
     [PrimaryKey(nameof(ItemRef))]
     [Index(nameof(State))]
-    public class OpdsDownloadEntry
+    public class OpdsDownloadEntry : IBuiltInDownloadEntry
     {
         /// <summary><c>&lt;catalog&gt;/&lt;book key&gt;</c>, e.g. <c>flibusta/b93857</c>.</summary>
         [MaxLength(256)]

@@ -3,37 +3,33 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Convy.Services.Diagnostics;
-using Convy.Services.Downloaders.Gallery;
-using Convy.Services.Downloads;
+using Convy.Services.Downloaders.BuiltIn;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace Convy.Services;
 
 /// <summary>
-/// Downloads queued galleries one at a time (the sites rate-limit by IP; the pages of one gallery already go a few at
-/// a time), and queues retries again when their time comes. Downloads that were running when Convy stopped start again
-/// after a restart.
+/// Runs queued downloads of one built-in downloader one at a time, resumes downloads interrupted by a restart,
+/// and re-queues retrying downloads once their backoff expires.
 /// </summary>
-public sealed class GalleryDownloadWorker : BackgroundService
+public sealed class BuiltInDownloadWorker<TDownload> : BackgroundService
+    where TDownload : class, IBuiltInDownload
 {
     private static readonly TimeSpan RetryCheckInterval = TimeSpan.FromSeconds(30);
 
-    private readonly IGalleryDownloadStore _store;
-    private readonly GalleryDownloadQueue _queue;
-    private readonly GalleryDownloadRunner _runner;
+    private readonly IBuiltInDownloadStore<TDownload> _store;
+    private readonly BuiltInDownloadRunnerBase<TDownload> _runner;
     private readonly TimeProvider _timeProvider;
-    private readonly ILogger<GalleryDownloadWorker> _logger;
+    private readonly ILogger<BuiltInDownloadWorker<TDownload>> _logger;
 
-    public GalleryDownloadWorker(
-        IGalleryDownloadStore store,
-        GalleryDownloadQueue queue,
-        GalleryDownloadRunner runner,
+    public BuiltInDownloadWorker(
+        IBuiltInDownloadStore<TDownload> store,
+        BuiltInDownloadRunnerBase<TDownload> runner,
         TimeProvider timeProvider,
-        ILogger<GalleryDownloadWorker> logger)
+        ILogger<BuiltInDownloadWorker<TDownload>> logger)
     {
         _store = store;
-        _queue = queue;
         _runner = runner;
         _timeProvider = timeProvider;
         _logger = logger;
@@ -52,29 +48,34 @@ public sealed class GalleryDownloadWorker : BackgroundService
         }
     }
 
+    /// <summary>Queues what was queued or running when Convy stopped.</summary>
     private async Task ResumeAsync(CancellationToken cancellationToken)
     {
+        var now = _timeProvider.GetUtcNow();
         foreach (var download in await _store.ListAsync(cancellationToken).ConfigureAwait(false))
         {
-            if (download.State == GalleryDownloadState.Downloading)
+            if (download.State == BuiltInDownloadState.Downloading)
             {
-                await _store.TryUpdateAsync(download with { State = GalleryDownloadState.Queued }, download.State, cancellationToken).ConfigureAwait(false);
-                _queue.Enqueue(download.ItemRef);
+                if (await _store.TryUpdateAsync(_runner.WithQueued(download, now), download.State, cancellationToken)
+                        .ConfigureAwait(false))
+                {
+                    _runner.Queue.Enqueue(download.ItemRef);
+                }
             }
-            else if (download.State == GalleryDownloadState.Queued)
+            else if (download.State == BuiltInDownloadState.Queued)
             {
-                _queue.Enqueue(download.ItemRef);
+                _runner.Queue.Enqueue(download.ItemRef);
             }
         }
     }
 
     private async Task DownloadAsync(CancellationToken stoppingToken)
     {
-        await foreach (var itemRef in _queue.ReadAllAsync(stoppingToken).ConfigureAwait(false))
+        await foreach (var itemRef in _runner.Queue.ReadAllAsync(stoppingToken).ConfigureAwait(false))
         {
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            using var scope = LogScopes.Item(_logger, DownloadProviders.Gallery, itemRef);
-            _queue.Started(itemRef, stop);
+            using var scope = LogScopes.Item(_logger, _runner.Provider, itemRef);
+            _runner.Queue.Started(itemRef, stop);
             try
             {
                 await _runner.RunAsync(itemRef, stop.Token).ConfigureAwait(false);
@@ -93,11 +94,12 @@ public sealed class GalleryDownloadWorker : BackgroundService
             }
             finally
             {
-                _queue.Finished(itemRef);
+                _runner.Queue.Finished(itemRef);
             }
         }
     }
 
+    /// <summary>Queues retrying downloads whose time has come.</summary>
     private async Task RetryAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(RetryCheckInterval, _timeProvider);
@@ -107,18 +109,21 @@ public sealed class GalleryDownloadWorker : BackgroundService
             {
                 var now = _timeProvider.GetUtcNow();
                 var due = (await _store.ListAsync(stoppingToken).ConfigureAwait(false))
-                    .Where(d => d.State == GalleryDownloadState.Retrying && d.NextAttemptAt <= now);
+                    .Where(d => d.State == BuiltInDownloadState.Retrying && d.NextAttemptAt <= now);
+
                 foreach (var download in due)
                 {
-                    if (await _store.TryUpdateAsync(download with { State = GalleryDownloadState.Queued }, download.State, stoppingToken).ConfigureAwait(false))
+                    // Only one writer moves it back to the queue.
+                    if (await _store.TryUpdateAsync(_runner.WithQueued(download, now), download.State, stoppingToken)
+                            .ConfigureAwait(false))
                     {
-                        _queue.Enqueue(download.ItemRef);
+                        _runner.Queue.Enqueue(download.ItemRef);
                     }
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger.LogError(ex, "Could not queue gallery downloads for a retry.");
+                _logger.LogError(ex, "Could not queue {Provider} downloads for a retry.", _runner.Provider);
             }
         }
     }

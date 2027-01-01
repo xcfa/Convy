@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Net;
 using System.Text;
+using Convy.Services.Downloaders.BuiltIn;
 using Convy.Services.Downloaders.Gallery;
 using Convy.Services.Downloads;
 using Convy.Services.External;
@@ -39,6 +40,7 @@ internal sealed class GalleryHarness : IDisposable
         };
         Api = new GalleryApiService(
             Registry, Media.Catalog(categories), Jobs, JobStore, new DownloaderResolver([Downloader]),
+            new GalleryDownloadLookup(Store),
             new StaticOptions<GalleryOptions>(Options), new StaticOptions<SearchOptions>(new SearchOptions { SourceTimeoutSeconds = 5 }));
     }
 
@@ -144,7 +146,7 @@ public class GalleryDownloaderTests
         await h.Runner.RunAsync(itemRef, CancellationToken.None);
 
         var download = (await h.Store.GetAsync(itemRef, CancellationToken.None))!;
-        Assert.Equal((GalleryDownloadState.Completed, 2, 2), (download.State, download.PagesDone, download.PagesTotal));
+        Assert.Equal((BuiltInDownloadState.Completed, 2, 2), (download.State, download.PagesDone, download.PagesTotal));
         Assert.Contains("https://img.gallery.test/img/g2/2.jpg", h.Web.Requested);
     }
 
@@ -176,7 +178,7 @@ public class GalleryDownloaderTests
 
         var download = (await h.Store.GetAsync(itemRef, CancellationToken.None))!;
         // The site's own archive, its pages counted: two, not the three the gallery said.
-        Assert.Equal((GalleryDownloadState.Completed, 2, 2, (long)made.Length), (download.State, download.PagesDone, download.PagesTotal, download.Bytes));
+        Assert.Equal((BuiltInDownloadState.Completed, 2, 2, (long)made.Length), (download.State, download.PagesDone, download.PagesTotal, download.Bytes));
         Assert.Equal(made, await File.ReadAllBytesAsync(download.ArchivePath, CancellationToken.None));
         Assert.Equal("secret", FakeSiteHandler.Header(h.Web.Requests.Single(r => r.RequestUri!.AbsoluteUri == "https://files.gallery.test/g3.cbz"), "X-Token"));
         Assert.DoesNotContain(h.Web.Requested, r => r.StartsWith("https://gallery.test/api/g/g3/pages", StringComparison.Ordinal));
@@ -206,7 +208,7 @@ public class GalleryDownloaderTests
             await h.Runner.RunAsync(itemRef, CancellationToken.None);
 
             var download = (await h.Store.GetAsync(itemRef, CancellationToken.None))!;
-            Assert.Equal((GalleryDownloadState.Completed, 2), (download.State, download.PagesDone));
+            Assert.Equal((BuiltInDownloadState.Completed, 2), (download.State, download.PagesDone));
             Assert.False(File.Exists(download.ArchivePath + ".part"));
             using var zip = ZipFile.OpenRead(download.ArchivePath);
             Assert.Equal(["0001.jpg", "0002.jpg"], zip.Entries.Select(e => e.Name).Order());
@@ -223,7 +225,7 @@ public class GalleryDownloaderTests
         await h.Runner.RunAsync(itemRef, CancellationToken.None);
 
         var download = (await h.Store.GetAsync(itemRef, CancellationToken.None))!;
-        Assert.Equal(GalleryDownloadState.Retrying, download.State);
+        Assert.Equal(BuiltInDownloadState.Retrying, download.State);
         Assert.Contains("Page 3", download.Error);
         Assert.Equal(h.Time.Now + TimeSpan.FromMinutes(1), download.NextAttemptAt);
         Assert.Equal(2, download.PagesDone);
@@ -233,23 +235,23 @@ public class GalleryDownloaderTests
 
         // The retry: the two pages on disk are not fetched again.
         var before = h.Web.Requested.Count(u => u == "https://img.gallery.test/img/g3/1.jpg");
-        await h.Store.TryUpdateAsync(download with { State = GalleryDownloadState.Queued }, download.State, CancellationToken.None);
+        await h.Store.TryUpdateAsync(download with { State = BuiltInDownloadState.Queued }, download.State, CancellationToken.None);
         await h.Runner.RunAsync(itemRef, CancellationToken.None);
         Assert.Equal(before, h.Web.Requested.Count(u => u == "https://img.gallery.test/img/g3/1.jpg"));
         download = (await h.Store.GetAsync(itemRef, CancellationToken.None))!;
-        Assert.Equal((GalleryDownloadState.Retrying, 2), (download.State, download.Attempts));
+        Assert.Equal((BuiltInDownloadState.Retrying, 2), (download.State, download.Attempts));
 
-        await h.Store.TryUpdateAsync(download with { State = GalleryDownloadState.Queued }, download.State, CancellationToken.None);
+        await h.Store.TryUpdateAsync(download with { State = BuiltInDownloadState.Queued }, download.State, CancellationToken.None);
         await h.Runner.RunAsync(itemRef, CancellationToken.None);
         download = (await h.Store.GetAsync(itemRef, CancellationToken.None))!;
-        Assert.Equal(GalleryDownloadState.Failed, download.State);
+        Assert.Equal(BuiltInDownloadState.Failed, download.State);
         Assert.Equal(DownloadState.Failed, (await h.Downloader.GetItemAsync(itemRef, CancellationToken.None))!.State);
 
         // The site fixed: a new job for the same release picks the pages up.
         h.Web.Bytes("https://img.gallery.test/img/g3/3.jpg", "page 3"u8.ToArray());
         await h.Downloader.AddAsync(new GalleryPayload("test-gallery", GalleryHarness.Release("g3"), "Title", 3), FileSelection.All, new AddOptions(null), CancellationToken.None);
         await h.Runner.RunAsync(itemRef, CancellationToken.None);
-        Assert.Equal(GalleryDownloadState.Completed, (await h.Store.GetAsync(itemRef, CancellationToken.None))!.State);
+        Assert.Equal(BuiltInDownloadState.Completed, (await h.Store.GetAsync(itemRef, CancellationToken.None))!.State);
     }
 
     [Fact]
@@ -277,8 +279,23 @@ public class GalleryDownloaderTests
         await h.Runner.RunAsync(itemRef, CancellationToken.None);
 
         var download = (await h.Store.GetAsync(itemRef, CancellationToken.None))!;
-        Assert.Equal(GalleryDownloadState.Failed, download.State);
+        Assert.Equal(BuiltInDownloadState.Failed, download.State);
         Assert.Contains("'gone' is not available", download.Error);
+    }
+
+    [Fact]
+    public async Task GetDownloadDirectoriesAsyncDoesNotCreateMissingDirectory()
+    {
+        using var h = new GalleryHarness();
+        var missingPath = Path.Combine(Path.GetTempPath(), $"convy-gallery-missing-{Guid.NewGuid():N}");
+        var downloader = new GalleryDownloader(missingPath, h.Store, h.Queue, h.Time, NullLogger<GalleryDownloader>.Instance);
+
+        Assert.False(Directory.Exists(missingPath));
+
+        var dirs = await downloader.GetDownloadDirectoriesAsync(CancellationToken.None);
+
+        Assert.Equal([missingPath], dirs);
+        Assert.False(Directory.Exists(missingPath));
     }
 
     [Theory]
@@ -406,5 +423,153 @@ public class GalleryApiTests
         Assert.Equal("en", stored.Metadata!["language"]);
         Assert.Equal("Someone", stored.Metadata["artists"]);
         Assert.Contains("full color", stored.Metadata["tags"]);
+    }
+
+    [Fact]
+    public async Task WorksWithGenericDownloaderAndLookupWithoutDowncast()
+    {
+        using var h = new GalleryHarness();
+        h.Gallery("g1", "One", 2);
+
+        var stubDownloader = new StubGalleryDownloader(h.Downloads);
+        var resolver = new DownloaderResolver([stubDownloader]);
+        var fakeFs = new FakeFileSystem();
+        var jobs = TestFactories.CreateJobService(
+            resolver, new FakeRules(), h.JobStore, new JobTransitions(h.JobStore, new RecordingJobEvents()),
+            fakeFs, fakeFs, new StaticOptions<JobOptions>(new JobOptions()), h.Time);
+        var categories = new Dictionary<string, CategoryOptions>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["manga"] = new CategoryOptions { Description = "Manga", QbittorrentCategory = "Manga", Sources = ["test-gallery"] },
+            ["other"] = new CategoryOptions { Description = "Other" },
+        };
+        var api = new GalleryApiService(
+            h.Registry, Media.Catalog(categories), jobs, h.JobStore, resolver,
+            new GalleryDownloadLookup(h.Store),
+            new StaticOptions<GalleryOptions>(h.Options), new StaticOptions<SearchOptions>(new SearchOptions { SourceTimeoutSeconds = 5 }));
+
+        var started = await api.StartJobAsync(new ApiStartJobRequest("test-gallery", GalleryHarness.Release("g1")), CancellationToken.None);
+        Assert.Equal(("j_1", "queued", "One", 0, (int?)null, false), (started.JobId, started.Status, started.Title, started.PagesDone, started.PagesTotal, started.ArchiveReady));
+
+        var archiveDir = Path.Combine(h.Downloads, "test-gallery", "k1", "One");
+        Directory.CreateDirectory(archiveDir);
+        var archiveFile = Path.Combine(archiveDir, "One.cbz");
+        await File.WriteAllBytesAsync(archiveFile, "CBZ-DATA"u8.ToArray(), CancellationToken.None);
+        await h.Store.SaveAsync(new GalleryDownload
+        {
+            ItemRef = $"test-gallery:{GalleryHarness.Release("g1")}",
+            SourceId = "test-gallery",
+            ContentId = GalleryHarness.Release("g1"),
+            Title = "One",
+            Folder = "One",
+            FileName = "One.cbz",
+            SavePath = Path.Combine(h.Downloads, "test-gallery", "k1"),
+            PagesTotal = 2,
+            PagesDone = 2,
+            Bytes = 8,
+            State = BuiltInDownloadState.Completed,
+            CreatedAt = h.Time.Now,
+            UpdatedAt = h.Time.Now,
+        }, CancellationToken.None);
+
+        var fetched = (await api.GetJobAsync("j_1", CancellationToken.None))!;
+        Assert.Equal((2, 2, 8L, true), (fetched.PagesDone, fetched.PagesTotal, fetched.SizeBytes, fetched.ArchiveReady));
+
+        var (path, fileName) = await api.GetArchiveAsync("j_1", CancellationToken.None);
+        Assert.Equal((archiveFile, "One.cbz"), (path, fileName));
+    }
+
+    [Fact]
+    public async Task Returns503WhenGalleryDownloadsPathIsUnsetButAllowsNonGalleryJobs()
+    {
+        using var h = new GalleryHarness();
+        h.Gallery("g1", "One", 2);
+
+        var emptyResolver = new DownloaderResolver([]);
+        var categories = new Dictionary<string, CategoryOptions>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["manga"] = new CategoryOptions { Description = "Manga", Sources = ["test-gallery"] },
+            ["other"] = new CategoryOptions { Description = "Other" },
+        };
+        var api = new GalleryApiService(
+            h.Registry, Media.Catalog(categories), h.Jobs, h.JobStore, emptyResolver,
+            new GalleryDownloadLookup(null),
+            new StaticOptions<GalleryOptions>(h.Options), new StaticOptions<SearchOptions>(new SearchOptions { SourceTimeoutSeconds = 5 }));
+
+        var startEx = await Assert.ThrowsAsync<ApiException>(() =>
+            api.StartJobAsync(new ApiStartJobRequest("test-gallery", GalleryHarness.Release("g1")), CancellationToken.None));
+        Assert.Equal(503, startEx.Status);
+        Assert.Contains("gallery.downloads_path", startEx.Message);
+
+        var galleryJob = await h.JobStore.CreateAsync(new JobRecord
+        {
+            Id = 0,
+            Provider = DownloadProviders.Gallery,
+            ItemRef = "test-gallery:g1",
+            Category = "manga",
+            Title = "One",
+            Status = JobStatus.Downloading,
+            LastProgressAt = h.Time.Now,
+            CreatedAt = h.Time.Now,
+            UpdatedAt = h.Time.Now,
+        }, CancellationToken.None);
+
+        var getGalleryEx = await Assert.ThrowsAsync<ApiException>(() => api.GetJobAsync(galleryJob.JobId, CancellationToken.None));
+        Assert.Equal(503, getGalleryEx.Status);
+
+        var archiveEx = await Assert.ThrowsAsync<ApiException>(() => api.GetArchiveAsync(galleryJob.JobId, CancellationToken.None));
+        Assert.Equal(503, archiveEx.Status);
+
+        var otherJob = await h.JobStore.CreateAsync(new JobRecord
+        {
+            Id = 0,
+            Provider = DownloadProviders.QBittorrent,
+            ItemRef = "hash-1",
+            Category = "manga",
+            Title = "Other",
+            Status = JobStatus.Downloading,
+            LastProgressAt = h.Time.Now,
+            CreatedAt = h.Time.Now,
+            UpdatedAt = h.Time.Now,
+        }, CancellationToken.None);
+
+        var nonGalleryDto = await api.GetJobAsync(otherJob.JobId, CancellationToken.None);
+        Assert.NotNull(nonGalleryDto);
+        Assert.Equal(otherJob.JobId, nonGalleryDto!.JobId);
+        Assert.False(nonGalleryDto.ArchiveReady);
+    }
+
+    private sealed class StubGalleryDownloader(string downloadsPath) : IDownloader
+    {
+        private readonly Dictionary<string, DownloadItem> _items = new(StringComparer.Ordinal);
+
+        public string Provider => DownloadProviders.Gallery;
+        public Protocol Protocol => Protocol.Gallery;
+
+        public Task<string> AddAsync(DownloadPayload payload, FileSelection selection, AddOptions options, CancellationToken cancellationToken)
+        {
+            var gallery = (GalleryPayload)payload;
+            var itemRef = GetItemRef(payload);
+            _items[itemRef] = new DownloadItem
+            {
+                Provider = Provider,
+                ItemRef = itemRef,
+                Name = gallery.Title,
+                SavePath = downloadsPath,
+                State = DownloadState.Queued,
+            };
+            return Task.FromResult(itemRef);
+        }
+
+        public string GetItemRef(DownloadPayload payload)
+        {
+            var gallery = (GalleryPayload)payload;
+            return $"{gallery.SourceId}:{gallery.ContentId}";
+        }
+
+        public Task CancelAsync(string itemRef, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<IReadOnlyList<DownloadItem>> GetItemsAsync(CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<DownloadItem>>(_items.Values.ToList());
+        public Task<DownloadItem?> GetItemAsync(string itemRef, CancellationToken cancellationToken) => Task.FromResult(_items.GetValueOrDefault(itemRef));
+        public Task<IReadOnlyList<string>> GetDownloadDirectoriesAsync(CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>([downloadsPath]);
+        public Task<string?> GetDownloadDirectoryAsync(AddOptions options, CancellationToken cancellationToken) => Task.FromResult<string?>(downloadsPath);
     }
 }

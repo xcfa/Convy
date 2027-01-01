@@ -10,7 +10,7 @@ namespace Convy.Data.Entities
     /// </summary>
     [PrimaryKey(nameof(ItemRef))]
     [Index(nameof(State))]
-    public class GalleryDownloadEntry
+    public class GalleryDownloadEntry : IBuiltInDownloadEntry
     {
         /// <summary><c>&lt;source&gt;:&lt;content id&gt;</c>, e.g. <c>e-hentai:123456/abcdef0123</c>.</summary>
         [MaxLength(512)]
