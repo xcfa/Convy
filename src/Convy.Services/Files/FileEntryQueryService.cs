@@ -22,6 +22,12 @@ public sealed class FileEntryQueryService : IFileEntryQueryService
 
         var query = db.FileEntries.AsNoTracking();
 
+        if (!string.IsNullOrWhiteSpace(filter.Provider))
+        {
+            var provider = filter.Provider.Trim().ToLowerInvariant();
+            query = query.Where(e => e.Provider.ToLower() == provider);
+        }
+
         if (!string.IsNullOrEmpty(filter.InfoHash))
         {
             query = query.Where(e => e.InfoHash == filter.InfoHash);
@@ -43,6 +49,7 @@ public sealed class FileEntryQueryService : IFileEntryQueryService
         IEnumerable<FileEntryDto> results = await query
             .Select(e => new FileEntryDto
             {
+                Provider = e.Provider,
                 InfoHash = e.InfoHash,
                 FilePath = e.FilePath,
                 TargetPath = e.TargetPath,

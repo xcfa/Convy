@@ -218,6 +218,7 @@ public sealed class SourceCallRunnerTests
 
         var fileDto = new Convy.Services.Files.FileEntryDto
         {
+            Provider = "qbittorrent",
             InfoHash = "abc",
             FilePath = "/a",
             TargetPath = "/b",

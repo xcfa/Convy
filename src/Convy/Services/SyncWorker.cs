@@ -19,7 +19,7 @@ public sealed class SyncWorker : BackgroundService, ISyncTrigger
 {
     private readonly SyncCycleService _cycle;
     private readonly IOptionsMonitor<UserSettings> _userSettings;
-    private readonly IOptions<QBitTorrentConnectionSettings> _connectionSettings;
+    private readonly IOptionsMonitor<SyncOptions> _syncOptions;
     private readonly ILogger<SyncWorker> _logger;
 
     // Wake-up signals for the loop. Capacity 1 with DropWrite coalesces bursts; whether a
@@ -33,16 +33,17 @@ public sealed class SyncWorker : BackgroundService, ISyncTrigger
     private int _manualTriggerPending;
     private volatile bool _isSyncing;
     private IDisposable? _settingsChangeRegistration;
+    private IDisposable? _syncOptionsChangeRegistration;
 
     public SyncWorker(
         SyncCycleService cycle,
         IOptionsMonitor<UserSettings> userSettings,
-        IOptions<QBitTorrentConnectionSettings> connectionSettings,
+        IOptionsMonitor<SyncOptions> syncOptions,
         ILogger<SyncWorker> logger)
     {
         _cycle = cycle;
         _userSettings = userSettings;
-        _connectionSettings = connectionSettings;
+        _syncOptions = syncOptions;
         _logger = logger;
     }
 
@@ -58,6 +59,7 @@ public sealed class SyncWorker : BackgroundService, ISyncTrigger
     {
         // Settings changes only wake the loop so the new interval takes effect.
         _settingsChangeRegistration = _userSettings.OnChange(_ => _wakeUps.Writer.TryWrite(true));
+        _syncOptionsChangeRegistration = _syncOptions.OnChange(_ => _wakeUps.Writer.TryWrite(true));
 
         var shouldSync = GetAutoSyncEnabled();
 
@@ -102,19 +104,20 @@ public sealed class SyncWorker : BackgroundService, ISyncTrigger
     public override void Dispose()
     {
         _settingsChangeRegistration?.Dispose();
+        _syncOptionsChangeRegistration?.Dispose();
         base.Dispose();
     }
 
     private bool GetAutoSyncEnabled()
     {
         return _userSettings.CurrentValue.AutoSyncEnabled
-               ?? _connectionSettings.Value.SyncInterval > TimeSpan.Zero;
+               ?? _syncOptions.CurrentValue.Interval > TimeSpan.Zero;
     }
 
     private TimeSpan GetSyncInterval()
     {
         return _userSettings.CurrentValue.SyncInterval
-               ?? _connectionSettings.Value.SyncInterval;
+               ?? _syncOptions.CurrentValue.Interval;
     }
 
     /// <summary>Returns when the interval elapses or the loop is woken up.</summary>

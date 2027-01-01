@@ -1,4 +1,5 @@
 using Convy.Infrastructure.Helpers;
+using Convy.PathExpressions.Mappings;
 using Convy.Services.Downloads;
 using Convy.Services.Jobs;
 using Convy.Services.Rules;
@@ -68,11 +69,11 @@ public sealed class StorageLayoutValidator
         var notChecked = new List<string>();
 
         // Everything files are hard-linked into: the rule paths.
-        var targets = new List<(string What, string? Mount)>();
+        var ruleTargets = new List<(MappingRule Rule, string What, string? Mount)>();
         foreach (var rule in rules.Mappings.Rules)
         {
             var mount = await _fileSystem.GetMountIdAsync(rule.OutputPath, cancellationToken).ConfigureAwait(false);
-            targets.Add(($"Rule '{rule.Name ?? rule.RawCondition}' path '{rule.OutputPath}'", mount));
+            ruleTargets.Add((rule, $"Rule '{rule.Name ?? rule.RawCondition}' path '{rule.OutputPath}'", mount));
         }
 
         // jobs.processing_path uses CoW reflinks with copy fallback, so a separate mount is valid;
@@ -118,8 +119,13 @@ public sealed class StorageLayoutValidator
                     continue;
                 }
 
-                foreach (var (what, targetMount) in targets)
+                foreach (var (rule, what, targetMount) in ruleTargets)
                 {
+                    if (!rule.CanMatchProvider(downloader.Provider))
+                    {
+                        continue;
+                    }
+
                     if (targetMount is not null && targetMount != mount)
                     {
                         problems.Add(

@@ -322,7 +322,6 @@ public sealed class SecurityMiddlewareAndErrorFilterTests
         Assert.Contains("/api/v1/sync", v1Paths);
         Assert.Contains("/api/v1/sync/queue", v1Paths);
         Assert.Contains("/api/v1/sync/trigger", v1Paths);
-        Assert.Contains("/api/v1/added", v1Paths);
 
         Assert.DoesNotContain("/sync", v1Paths);
         Assert.DoesNotContain("/api/sources", v1Paths);

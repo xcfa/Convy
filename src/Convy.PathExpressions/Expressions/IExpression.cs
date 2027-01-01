@@ -16,6 +16,13 @@ public interface IExpression
     /// </remarks>
     bool Evaluate(IReadOnlyDictionary<string, object?> properties);
 
+    /// <summary>
+    /// Partially evaluates this node using only the properties present in <paramref name="knownProperties"/>.
+    /// Returns <c>true</c> if the node definitely matches, <c>false</c> if it definitely cannot match
+    /// regardless of unknown properties, or <c>null</c> if the result depends on unknown properties.
+    /// </summary>
+    bool? EvaluatePartial(IReadOnlyDictionary<string, object?> knownProperties);
+
     /// <summary>Adds the canonical names of every property this node references.</summary>
     void CollectProperties(ISet<string> names);
 }
