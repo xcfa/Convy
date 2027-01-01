@@ -42,6 +42,10 @@ public sealed record CachedResult
     public string? InfoUrl { get; init; }
 
     public required string ContentId { get; init; }
+
+    /// <summary>Source metadata properties (from <see cref="ContentInfo.Properties"/>), when any.</summary>
+    public IReadOnlyDictionary<string, string>? Properties { get; init; }
+
     public required DateTimeOffset ExpiresAt { get; init; }
 }
 
@@ -261,6 +265,9 @@ public sealed class EfSearchCache : ISearchCache
         entry.SourcesJson = JsonSerializer.Serialize(result.Sources, Json);
         entry.MatchedQueriesJson = JsonSerializer.Serialize(result.MatchedQueries, Json);
         entry.DedupKey = result.DedupKey;
+        entry.PropertiesJson = result.Properties is { Count: > 0 }
+            ? JsonSerializer.Serialize(result.Properties, Json)
+            : null;
         entry.ExpiresAt = result.ExpiresAt.ToUnixTimeSeconds();
     }
 
@@ -279,6 +286,9 @@ public sealed class EfSearchCache : ISearchCache
         SourceId = entry.SourceId,
         InfoUrl = entry.InfoUrl,
         ContentId = entry.ContentId,
+        Properties = entry.PropertiesJson is null
+            ? null
+            : JsonSerializer.Deserialize<Dictionary<string, string>>(entry.PropertiesJson, Json),
         ExpiresAt = DateTimeOffset.FromUnixTimeSeconds(entry.ExpiresAt),
     };
 }

@@ -183,6 +183,8 @@ public sealed class MediaDownloadService
             fileCount = best is null ? 0 : 1;
         }
 
+        var releaseMetadata = MergeMetadata(result.Properties, (payload as GalleryPayload)?.Metadata);
+
         return new StartJobRequest
         {
             Payload = payload,
@@ -198,7 +200,31 @@ public sealed class MediaDownloadService
             OriginUrl = result.InfoUrl,
             OriginQuery = result.MatchedQueries.FirstOrDefault(),
             Instruction = instruction,
+            Metadata = releaseMetadata,
         };
+    }
+
+    private static IReadOnlyDictionary<string, string>? MergeMetadata(
+        IReadOnlyDictionary<string, string>? cached,
+        IReadOnlyDictionary<string, string>? resolved)
+    {
+        if (cached is not { Count: > 0 })
+        {
+            return resolved is { Count: > 0 } ? resolved : null;
+        }
+
+        if (resolved is not { Count: > 0 })
+        {
+            return cached;
+        }
+
+        var merged = new Dictionary<string, string>(cached, StringComparer.Ordinal);
+        foreach (var (key, value) in resolved)
+        {
+            merged[key] = value;
+        }
+
+        return merged;
     }
 
     private async Task<DownloadPayload> ResolveAsync(IContentSource source, CachedResult result, CancellationToken cancellationToken)

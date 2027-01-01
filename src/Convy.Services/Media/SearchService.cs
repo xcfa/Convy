@@ -421,6 +421,9 @@ public sealed class SearchService
             SourceId = _source.Id,
             InfoUrl = _content.InfoUrl,
             ContentId = _content.ContentId,
+            Properties = _content.Properties is { Count: > 0 }
+                ? new Dictionary<string, string>(_content.Properties, StringComparer.Ordinal)
+                : null,
             ExpiresAt = expiresAt,
         };
     }
