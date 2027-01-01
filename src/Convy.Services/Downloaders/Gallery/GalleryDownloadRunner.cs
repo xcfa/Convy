@@ -1,4 +1,6 @@
 using System.IO.Compression;
+using Convy.Services.Downloaders.BuiltIn;
+using Convy.Services.Downloads;
 using Convy.Services.Media;
 using Convy.Sources;
 using Microsoft.Extensions.Logging;
@@ -9,20 +11,13 @@ namespace Convy.Services.Downloaders.Gallery;
 /// <summary>
 /// Downloads one gallery: as the archive the site makes when the source has one for it, else page by page — lists its
 /// pages through the source, fetches the images that are not on disk yet (a few at a time, each through the source's
-/// HTTP) into <see cref="GalleryDownload.WorkPath"/>, then zips them into the CBZ. A failure is tried again later (up to <see cref="MaxAttempts"/> runs); pages already fetched are kept between runs.
+/// HTTP) into <see cref="GalleryDownload.WorkPath"/>, then zips them into the CBZ. A failure is tried again later (up to
+/// <see cref="BuiltInDownloadRunnerBase{TDownload}.MaxAttempts"/> runs); pages already fetched are kept between runs.
 /// </summary>
-public sealed class GalleryDownloadRunner
+public sealed class GalleryDownloadRunner : BuiltInDownloadRunnerBase<GalleryDownload>
 {
-    public const int MaxAttempts = 3;
-
-    private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5)];
-
-    private readonly IGalleryDownloadStore _store;
     private readonly ISourceRegistry _sources;
-    private readonly GalleryDownloadQueue _queue;
     private readonly IOptionsMonitor<GalleryOptions> _options;
-    private readonly TimeProvider _timeProvider;
-    private readonly ILogger<GalleryDownloadRunner> _logger;
 
     public GalleryDownloadRunner(
         IGalleryDownloadStore store,
@@ -31,24 +26,23 @@ public sealed class GalleryDownloadRunner
         IOptionsMonitor<GalleryOptions> options,
         TimeProvider timeProvider,
         ILogger<GalleryDownloadRunner> logger)
+        : base(store, queue, timeProvider, logger)
     {
-        _store = store;
         _sources = sources;
-        _queue = queue;
         _options = options;
-        _timeProvider = timeProvider;
-        _logger = logger;
     }
+
+    public override string Provider => DownloadProviders.Gallery;
 
     /// <summary>
     /// Works on one queued download until its archive is complete, it waits for a retry, or it fails.
     /// <paramref name="cancellationToken"/> stops it: a cancelled download stays cancelled, any other stop (shutdown)
     /// leaves it queued for the next start.
     /// </summary>
-    public async Task RunAsync(string itemRef, CancellationToken cancellationToken)
+    public override async Task RunAsync(string itemRef, CancellationToken cancellationToken)
     {
-        var download = await _store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
-        if (download is null || download.State != GalleryDownloadState.Queued)
+        var download = await Store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
+        if (download is null || download.State != BuiltInDownloadState.Queued)
         {
             return;
         }
@@ -56,20 +50,20 @@ public sealed class GalleryDownloadRunner
         if (await _sources.FindAsync(download.SourceId, cancellationToken).ConfigureAwait(false) is not IGallerySource source)
         {
             await UpdateAsync(
-                    download with { State = GalleryDownloadState.Failed, Error = $"The source '{download.SourceId}' is not available (its extension is not installed, or the source is disabled)." },
+                    download with { State = BuiltInDownloadState.Failed, Error = $"The source '{download.SourceId}' is not available (its extension is not installed, or the source is disabled)." },
                     download.State)
                 .ConfigureAwait(false);
             return;
         }
 
         var stored = download.State;
-        download = download with { State = GalleryDownloadState.Downloading, NextAttemptAt = null };
+        download = download with { State = BuiltInDownloadState.Downloading, NextAttemptAt = null };
         if (!await UpdateAsync(download, stored).ConfigureAwait(false))
         {
             return;
         }
 
-        stored = GalleryDownloadState.Downloading;
+        stored = BuiltInDownloadState.Downloading;
         try
         {
             download = await DownloadAsync(source, download, cancellationToken).ConfigureAwait(false);
@@ -77,8 +71,8 @@ public sealed class GalleryDownloadRunner
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // Unless it was cancelled, Convy is shutting down: carry on after the next start, from the pages saved so far.
-            var latest = await _store.GetAsync(itemRef, CancellationToken.None).ConfigureAwait(false);
-            await UpdateAsync((latest is { State: GalleryDownloadState.Downloading } ? latest : download) with { State = GalleryDownloadState.Queued }, stored).ConfigureAwait(false);
+            var latest = await Store.GetAsync(itemRef, CancellationToken.None).ConfigureAwait(false);
+            await UpdateAsync((latest is { State: BuiltInDownloadState.Downloading } ? latest : download) with { State = BuiltInDownloadState.Queued }, stored).ConfigureAwait(false);
             throw;
         }
         catch (Exception ex) when (ex is SourceException or HttpRequestException or IOException or InvalidDataException
@@ -90,19 +84,47 @@ public sealed class GalleryDownloadRunner
             }
 
             // The pages fetched before the failure were saved as they came: fail from that state, not the starting one.
-            var latest = await _store.GetAsync(itemRef, CancellationToken.None).ConfigureAwait(false);
-            await HandleFailureAsync(latest is { State: GalleryDownloadState.Downloading } ? latest : download,
-                ex is OperationCanceledException ? "No data from the site in time." : ex.Message).ConfigureAwait(false);
+            var latest = await Store.GetAsync(itemRef, CancellationToken.None).ConfigureAwait(false);
+            var target = latest is { State: BuiltInDownloadState.Downloading } ? latest : download;
+            var reason = ex is OperationCanceledException ? "No data from the site in time." : ex.Message;
+            await HandleFailureAsync(target, target.Title, reason).ConfigureAwait(false);
             return;
         }
 
-        if (!await UpdateAsync(download with { State = GalleryDownloadState.Completed, Error = null, Attempts = 0 }, stored).ConfigureAwait(false))
+        if (!await UpdateAsync(download with { State = BuiltInDownloadState.Completed, Error = null, Attempts = 0 }, stored).ConfigureAwait(false))
         {
             return;
         }
 
-        _logger.LogInformation("Downloaded {Title} ({Pages} pages) into {Path}.", download.Title, download.PagesDone, download.ArchivePath);
+        Logger.LogInformation("Downloaded {Title} ({Pages} pages) into {Path}.", download.Title, download.PagesDone, download.ArchivePath);
     }
+
+    public override GalleryDownload WithQueued(GalleryDownload download, DateTimeOffset updatedAt) =>
+        download with { State = BuiltInDownloadState.Queued, UpdatedAt = updatedAt };
+
+    protected override GalleryDownload WithRetrying(
+        GalleryDownload download, string error, int attempts, DateTimeOffset nextAttemptAt, DateTimeOffset updatedAt) =>
+        download with
+        {
+            State = BuiltInDownloadState.Retrying,
+            Error = error,
+            Attempts = attempts,
+            NextAttemptAt = nextAttemptAt,
+            UpdatedAt = updatedAt,
+        };
+
+    protected override GalleryDownload WithFailed(
+        GalleryDownload download, string error, int attempts, DateTimeOffset updatedAt) =>
+        download with
+        {
+            State = BuiltInDownloadState.Failed,
+            Error = error,
+            Attempts = attempts,
+            UpdatedAt = updatedAt,
+        };
+
+    protected override GalleryDownload WithUpdatedAt(GalleryDownload download, DateTimeOffset updatedAt) =>
+        download with { UpdatedAt = updatedAt };
 
     private async Task<GalleryDownload> DownloadAsync(IGallerySource source, GalleryDownload download, CancellationToken cancellationToken)
     {
@@ -119,7 +141,7 @@ public sealed class GalleryDownloadRunner
 
         Directory.CreateDirectory(download.WorkPath);
         download = download with { PagesTotal = pages.Count, PagesDone = CountDone(download.WorkPath, pages.Count), Bytes = SizeOf(download.WorkPath) };
-        if (!await UpdateAsync(download, GalleryDownloadState.Downloading).ConfigureAwait(false))
+        if (!await UpdateAsync(download, BuiltInDownloadState.Downloading).ConfigureAwait(false))
         {
             throw new ProgressLost();
         }
@@ -149,7 +171,7 @@ public sealed class GalleryDownloadRunner
                 try
                 {
                     state = state with { PagesDone = state.PagesDone + 1, Bytes = state.Bytes + bytes };
-                    if (!await UpdateAsync(state, GalleryDownloadState.Downloading).ConfigureAwait(false))
+                    if (!await UpdateAsync(state, BuiltInDownloadState.Downloading).ConfigureAwait(false))
                     {
                         Interlocked.CompareExchange(ref failure, new ProgressLost(), null);
                     }
@@ -187,46 +209,45 @@ public sealed class GalleryDownloadRunner
     /// </summary>
     private async Task<GalleryDownload?> DownloadArchiveAsync(IGallerySource source, GalleryDownload download, CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(download.ArchivePath)!);
-        var part = download.ArchivePath + ".part";
-        GalleryArchive? archive;
-        int pages;
+        int? pages;
         try
         {
-            await using (var output = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
-            {
-                archive = await source.DownloadArchiveAsync(download.ContentId, output, cancellationToken).ConfigureAwait(false);
-            }
+            pages = await PartFileWriter.WriteStagedAsync<GalleryArchive?, int?>(
+                download.ArchivePath,
+                (output, ct) => source.DownloadArchiveAsync(download.ContentId, output, ct),
+                (part, archive, _) =>
+                {
+                    if (archive is null)
+                    {
+                        return Task.FromResult<int?>(null);
+                    }
 
-            if (archive is null)
-            {
-                TryDelete(part);
-                return null;
-            }
+                    if (archive.Bytes == 0)
+                    {
+                        throw new SourceException(SourceErrorKind.Error, "The site sent an empty archive.");
+                    }
 
-            if (archive.Bytes == 0)
-            {
-                throw new SourceException(SourceErrorKind.Error, "The site sent an empty archive.");
-            }
+                    int count;
+                    using (var zip = ZipFile.OpenRead(part))
+                    {
+                        count = archive.Pages ?? zip.Entries.Count(e => ImageExtensions.Contains(Path.GetExtension(e.Name)));
+                    }
 
-            using (var zip = ZipFile.OpenRead(part))
-            {
-                pages = archive.Pages ?? zip.Entries.Count(e => ImageExtensions.Contains(Path.GetExtension(e.Name)));
-            }
-
-            File.Move(part, download.ArchivePath, overwrite: true);
+                    File.Move(part, download.ArchivePath, overwrite: true);
+                    return Task.FromResult<int?>(count);
+                },
+                cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is SourceException or HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException
                                        or OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
-            TryDelete(part);
-            _logger.LogWarning("{Title}: the site's archive failed ({Reason}); downloading the pages.", download.Title, ex.Message);
+            Logger.LogWarning("{Title}: the site's archive failed ({Reason}); downloading the pages.", download.Title, ex.Message);
             return null;
         }
-        catch
+
+        if (pages is null)
         {
-            TryDelete(part);
-            throw;
+            return null;
         }
 
         try
@@ -241,7 +262,7 @@ public sealed class GalleryDownloadRunner
             // Left behind; harmless.
         }
 
-        return download with { PagesTotal = pages, PagesDone = pages, Bytes = new FileInfo(download.ArchivePath).Length };
+        return download with { PagesTotal = pages.Value, PagesDone = pages.Value, Bytes = new FileInfo(download.ArchivePath).Length };
     }
 
     /// <summary>Fetches one page's image into the work folder as <c>NNNN.ext</c>; a broken mirror is tried once more.</summary>
@@ -262,44 +283,35 @@ public sealed class GalleryDownloadRunner
                 throw;
             }
 
-            _logger.LogWarning("Page {Page}: {Reason} Trying {Url}.", page.Number, ex.Message, retry);
+            Logger.LogWarning("Page {Page}: {Reason} Trying {Url}.", page.Number, ex.Message, retry);
             return await SaveAsync(source, workPath, page.Number, retry, deadline.Token).ConfigureAwait(false);
         }
     }
 
-    private async Task<long> SaveAsync(IGallerySource source, string workPath, int number, Uri url, CancellationToken cancellationToken)
+    private static async Task<long> SaveAsync(IGallerySource source, string workPath, int number, Uri url, CancellationToken cancellationToken)
     {
         using var image = await source.OpenImageAsync(url, cancellationToken).ConfigureAwait(false);
         var extension = ExtensionOf(image.MediaType, url);
         var target = Path.Combine(workPath, $"{number:0000}{extension}");
-        var part = target + ".part";
-        try
-        {
-            long total;
-            await using (var output = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+        return await PartFileWriter.WriteAsync(
+            target,
+            async (output, ct) =>
             {
-                await image.Content.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
-                total = output.Length;
-            }
+                await image.Content.CopyToAsync(output, ct).ConfigureAwait(false);
+                var total = output.Length;
+                if (total == 0)
+                {
+                    throw new SourceException(SourceErrorKind.Error, "The site sent an empty image.");
+                }
 
-            if (total == 0)
-            {
-                throw new SourceException(SourceErrorKind.Error, "The site sent an empty image.");
-            }
+                if (image.Length is { } expected && expected != total)
+                {
+                    throw new SourceException(SourceErrorKind.Error, $"The image is {total} bytes, the site announced {expected}.");
+                }
 
-            if (image.Length is { } expected && expected != total)
-            {
-                throw new SourceException(SourceErrorKind.Error, $"The image is {total} bytes, the site announced {expected}.");
-            }
-
-            File.Move(part, target, overwrite: true);
-            return total;
-        }
-        catch
-        {
-            TryDelete(part);
-            throw;
-        }
+                return total;
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Zips the pages (stored, not compressed: images do not shrink) into the archive, then removes the work folder.</summary>
@@ -308,29 +320,21 @@ public sealed class GalleryDownloadRunner
         var files = Enumerable.Range(1, pages)
             .Select(n => Existing(download.WorkPath, n) ?? throw new InvalidDataException($"Page {n} is missing on disk."))
             .ToList();
-        Directory.CreateDirectory(Path.GetDirectoryName(download.ArchivePath)!);
-        var part = download.ArchivePath + ".part";
-        try
-        {
-            await using (var output = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
-            await using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: false))
+
+        await PartFileWriter.WriteAsync(
+            download.ArchivePath,
+            async (output, ct) =>
             {
+                await using var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true);
                 foreach (var file in files)
                 {
                     var entry = zip.CreateEntry(Path.GetFileName(file), CompressionLevel.NoCompression);
                     await using var source = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
-                    await using var target = await entry.OpenAsync(cancellationToken).ConfigureAwait(false);
-                    await source.CopyToAsync(target, cancellationToken).ConfigureAwait(false);
+                    await using var target = await entry.OpenAsync(ct).ConfigureAwait(false);
+                    await source.CopyToAsync(target, ct).ConfigureAwait(false);
                 }
-            }
-
-            File.Move(part, download.ArchivePath, overwrite: true);
-        }
-        catch
-        {
-            TryDelete(part);
-            throw;
-        }
+            },
+            cancellationToken).ConfigureAwait(false);
 
         try
         {
@@ -343,30 +347,6 @@ public sealed class GalleryDownloadRunner
 
         return new FileInfo(download.ArchivePath).Length;
     }
-
-    private async Task HandleFailureAsync(GalleryDownload download, string reason)
-    {
-        var now = _timeProvider.GetUtcNow();
-        var attempts = download.Attempts + 1;
-        if (attempts < MaxAttempts)
-        {
-            var delay = RetryDelays[Math.Min(attempts - 1, RetryDelays.Length - 1)];
-            _logger.LogWarning("{Title}: {Reason} Trying again in {Delay} min.", download.Title, reason, delay.TotalMinutes);
-            await UpdateAsync(download with
-            {
-                State = GalleryDownloadState.Retrying, Error = reason, Attempts = attempts, NextAttemptAt = now + delay,
-            }, GalleryDownloadState.Downloading).ConfigureAwait(false);
-            return;
-        }
-
-        _logger.LogError("{Title} failed for good: {Reason}", download.Title, reason);
-        await UpdateAsync(download with { State = GalleryDownloadState.Failed, Error = reason, Attempts = attempts }, GalleryDownloadState.Downloading)
-            .ConfigureAwait(false);
-    }
-
-    /// <summary>Saves if the stored state is still <paramref name="expected"/>; <c>false</c> when a cancellation came first.</summary>
-    private Task<bool> UpdateAsync(GalleryDownload download, GalleryDownloadState expected) =>
-        _store.TryUpdateAsync(download with { UpdatedAt = _timeProvider.GetUtcNow() }, expected, CancellationToken.None);
 
     private static string? Existing(string workPath, int number) =>
         Directory.Exists(workPath)
@@ -403,18 +383,6 @@ public sealed class GalleryDownloadRunner
 
         var fromUrl = Path.GetExtension(url.AbsolutePath).ToLowerInvariant();
         return fromUrl is ".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" or ".avif" ? (fromUrl == ".jpeg" ? ".jpg" : fromUrl) : ".jpg";
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Left behind; overwritten by the next attempt.
-        }
     }
 
     /// <summary>The stored state changed under the run (a cancellation): stop quietly.</summary>

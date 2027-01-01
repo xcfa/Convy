@@ -754,7 +754,7 @@ public sealed class SyncCycleServiceTests : IDisposable
             SavePath = "/data/downloads/opds/flibusta/b1",
             Category = "Books",
             Files = [new("Автор - Книга.epub", "https://x/b/1/epub", null, false, 0, Wanted: true, Done: true, Bytes: 10)],
-            State = Downloaders.Opds.OpdsDownloadState.Completed,
+            State = Downloaders.BuiltIn.BuiltInDownloadState.Completed,
             CreatedAt = _time.Now,
             UpdatedAt = _time.Now,
         }, CancellationToken.None);

@@ -1,4 +1,6 @@
 using System.IO.Compression;
+using Convy.Services.Downloaders.BuiltIn;
+using Convy.Services.Downloads;
 using Convy.Services.Media;
 using Convy.Sources;
 using Microsoft.Extensions.Logging;
@@ -7,46 +9,37 @@ namespace Convy.Services.Downloaders.Opds;
 
 /// <summary>
 /// Downloads the wanted files of one book. A failed file is tried again later (up to
-/// <see cref="MaxAttempts"/> times); when it fails for good and the book was added without a
-/// file selection, the next preferred format takes its place (an EPUB the catalog cannot
-/// convert falls back to FB2).
+/// <see cref="BuiltInDownloadRunnerBase{TDownload}.MaxAttempts"/> times); when it fails for good and the book was added
+/// without a file selection, the next preferred format takes its place (an EPUB the catalog cannot convert falls back to FB2).
 /// </summary>
-public sealed class OpdsDownloadRunner
+public sealed class OpdsDownloadRunner : BuiltInDownloadRunnerBase<OpdsDownload>
 {
-    public const int MaxAttempts = 3;
-
     /// <summary>The largest file of a book.</summary>
     private const long MaxFileBytes = 2L * 1024 * 1024 * 1024;
 
-    private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5)];
-
-    private readonly IOpdsDownloadStore _store;
     private readonly ISourceRegistry _sources;
-    private readonly OpdsDownloadQueue _queue;
-    private readonly TimeProvider _timeProvider;
-    private readonly ILogger<OpdsDownloadRunner> _logger;
+    private readonly AsyncLocal<OpdsDownloadFile?> _failingFile = new();
 
     public OpdsDownloadRunner(
         IOpdsDownloadStore store, ISourceRegistry sources, OpdsDownloadQueue queue, TimeProvider timeProvider, ILogger<OpdsDownloadRunner> logger)
+        : base(store, queue, timeProvider, logger)
     {
-        _store = store;
         _sources = sources;
-        _queue = queue;
-        _timeProvider = timeProvider;
-        _logger = logger;
     }
+
+    public override string Provider => DownloadProviders.Opds;
 
     /// <summary>
     /// Works on one queued download until its files are complete, it waits for a retry, or it fails.
     /// <paramref name="cancellationToken"/> stops it: a cancelled download stays cancelled, any
     /// other stop (shutdown) leaves it queued for the next start.
     /// </summary>
-    public async Task RunAsync(string itemRef, CancellationToken cancellationToken)
+    public override async Task RunAsync(string itemRef, CancellationToken cancellationToken)
     {
         // Only queued downloads run: a retry is queued again when its time comes, so asking
         // twice never starts a download early or twice.
-        var download = await _store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
-        if (download is null || download.State != OpdsDownloadState.Queued)
+        var download = await Store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
+        if (download is null || download.State != BuiltInDownloadState.Queued)
         {
             return;
         }
@@ -54,7 +47,7 @@ public sealed class OpdsDownloadRunner
         if (await _sources.FindAsync(download.CatalogId, cancellationToken).ConfigureAwait(false) is not IFileSource source)
         {
             await UpdateAsync(
-                    download with { State = OpdsDownloadState.Failed, Error = $"The source '{download.CatalogId}' is not installed or not enabled." },
+                    download with { State = BuiltInDownloadState.Failed, Error = $"The source '{download.CatalogId}' is not installed or not enabled." },
                     download.State)
                 .ConfigureAwait(false);
             return;
@@ -62,13 +55,13 @@ public sealed class OpdsDownloadRunner
 
         // Every save expects the state this run wrote last, so a cancellation always wins.
         var stored = download.State;
-        download = download with { State = OpdsDownloadState.Downloading, NextAttemptAt = null };
+        download = download with { State = BuiltInDownloadState.Downloading, NextAttemptAt = null };
         if (!await UpdateAsync(download, stored).ConfigureAwait(false))
         {
             return;
         }
 
-        stored = OpdsDownloadState.Downloading;
+        stored = BuiltInDownloadState.Downloading;
 
         foreach (var file in download.WantedFiles.Where(f => !f.Done).ToList())
         {
@@ -80,14 +73,23 @@ public sealed class OpdsDownloadRunner
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 // Unless it was cancelled, Convy is shutting down: carry on after the next start.
-                await UpdateAsync(download with { State = OpdsDownloadState.Queued }, stored).ConfigureAwait(false);
+                await UpdateAsync(download with { State = BuiltInDownloadState.Queued }, stored).ConfigureAwait(false);
                 throw;
             }
             catch (Exception ex) when (ex is SourceException or HttpRequestException or IOException or InvalidDataException
                                            or OperationCanceledException or UnauthorizedAccessException)
             {
                 var reason = ex is OperationCanceledException ? "No data from the catalog in time." : ex.Message;
-                await HandleFailureAsync(download, file, reason).ConfigureAwait(false);
+                _failingFile.Value = file;
+                try
+                {
+                    await HandleFailureAsync(download, file.Name, reason).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _failingFile.Value = null;
+                }
+
                 return;
             }
 
@@ -98,14 +100,74 @@ public sealed class OpdsDownloadRunner
             }
         }
 
-        if (!await UpdateAsync(download with { State = OpdsDownloadState.Completed, Error = null, Attempts = 0 }, stored).ConfigureAwait(false))
+        if (!await UpdateAsync(download with { State = BuiltInDownloadState.Completed, Error = null, Attempts = 0 }, stored).ConfigureAwait(false))
         {
             return;
         }
 
-        _logger.LogInformation(
+        Logger.LogInformation(
             "Downloaded {Files} from {Catalog} into {Directory}.",
             string.Join(", ", download.WantedFiles.Select(f => f.Name)), source.Name, Path.Combine(download.SavePath, download.Folder));
+    }
+
+    public override OpdsDownload WithQueued(OpdsDownload download, DateTimeOffset updatedAt) =>
+        download with { State = BuiltInDownloadState.Queued, UpdatedAt = updatedAt };
+
+    protected override OpdsDownload WithRetrying(
+        OpdsDownload download, string error, int attempts, DateTimeOffset nextAttemptAt, DateTimeOffset updatedAt) =>
+        download with
+        {
+            State = BuiltInDownloadState.Retrying,
+            Error = error,
+            Attempts = attempts,
+            NextAttemptAt = nextAttemptAt,
+            UpdatedAt = updatedAt,
+        };
+
+    protected override OpdsDownload WithFailed(
+        OpdsDownload download, string error, int attempts, DateTimeOffset updatedAt) =>
+        download with
+        {
+            State = BuiltInDownloadState.Failed,
+            Error = error,
+            Attempts = attempts,
+            UpdatedAt = updatedAt,
+        };
+
+    protected override OpdsDownload WithUpdatedAt(OpdsDownload download, DateTimeOffset updatedAt) =>
+        download with { UpdatedAt = updatedAt };
+
+    protected override async Task OnAttemptsExhaustedAsync(
+        OpdsDownload download, string subject, string reason, int attempts, DateTimeOffset now)
+    {
+        var file = _failingFile.Value;
+        var next = file is not null && download.Fallback && file.Preference is { } rank
+            ? download.Files
+                .Where(f => !f.Wanted && !f.Failed && f.Preference > rank)
+                .OrderBy(f => f.Preference)
+                .FirstOrDefault()
+            : null;
+
+        if (file is not null && next is not null)
+        {
+            Logger.LogWarning("{File} failed for good ({Reason}); downloading {Next} instead.", file.Name, reason, next.Name);
+            var files = Replace(download.Files, file, file with { Wanted = false, Failed = true });
+            files = Replace(files, next, next with { Wanted = true });
+            if (await UpdateAsync(download with
+                {
+                    Files = files,
+                    State = BuiltInDownloadState.Queued,
+                    Error = $"{file.Name}: {reason} Trying {next.Name} instead.",
+                    Attempts = 0,
+                }, BuiltInDownloadState.Downloading).ConfigureAwait(false))
+            {
+                Queue.Enqueue(download.ItemRef);
+            }
+
+            return;
+        }
+
+        await base.OnAttemptsExhaustedAsync(download, subject, reason, attempts, now).ConfigureAwait(false);
     }
 
     private async Task<long> DownloadFileAsync(IFileSource source, OpdsDownload download, OpdsDownloadFile file, CancellationToken cancellationToken)
@@ -119,20 +181,16 @@ public sealed class OpdsDownloadRunner
             throw new UnauthorizedAccessException($"The file {file.Name} of {download.Folder} would land outside {download.SavePath}.");
         }
 
-        Directory.CreateDirectory(folder);
-        var part = target + ".part";
-
         // A file may take a while (a large PDF, a slow catalog), but not forever.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter((source.Timeout ?? TimeSpan.FromMinutes(1)) * 3);
 
-        try
-        {
-            await using (var output = new ProgressStream(
-                             new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true),
-                             total => _queue.ReportProgress(download.ItemRef, total)))
+        await PartFileWriter.WriteStagedAsync<object?, object?>(
+            target,
+            async (output, ct) =>
             {
-                var (fits, _, mediaType) = await source.FetchFileAsync(new Uri(file.Url), output, MaxFileBytes, deadline.Token).ConfigureAwait(false);
+                await using var progress = new ProgressStream(output, total => Queue.ReportProgress(download.ItemRef, total));
+                var (fits, _, mediaType) = await source.FetchFileAsync(new Uri(file.Url), progress, MaxFileBytes, ct).ConfigureAwait(false);
                 if (!fits)
                 {
                     throw new IOException($"{file.Name} is larger than {MaxFileBytes / (1024 * 1024)} MB.");
@@ -143,25 +201,25 @@ public sealed class OpdsDownloadRunner
                     throw new SourceException(SourceErrorKind.Error,
                         $"{source.Name} sent a web page instead of {file.Name} (it may still be converting the book, or the book was removed).");
                 }
-            }
 
-            if (file.Unzip)
+                return null;
+            },
+            async (part, _, ct) =>
             {
-                await ExtractSingleAsync(part, target, deadline.Token).ConfigureAwait(false);
-                File.Delete(part);
-            }
-            else
-            {
-                File.Move(part, target, overwrite: true);
-            }
+                if (file.Unzip)
+                {
+                    await ExtractSingleAsync(part, target, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    File.Move(part, target, overwrite: true);
+                }
 
-            return new FileInfo(target).Length;
-        }
-        catch
-        {
-            TryDelete(part);
-            throw;
-        }
+                return null;
+            },
+            deadline.Token).ConfigureAwait(false);
+
+        return new FileInfo(target).Length;
     }
 
     /// <summary>Stores the book inside a zip (an <c>.fb2</c> in a <c>.fb2.zip</c>) as <paramref name="target"/>.</summary>
@@ -176,94 +234,21 @@ public sealed class OpdsDownloadRunner
                         .FirstOrDefault()
                     ?? throw new InvalidDataException("The archive is empty.");
 
-        var unpacked = target + ".unzip";
-        try
-        {
-            await using (var input = await entry.OpenAsync(cancellationToken).ConfigureAwait(false))
-            await using (var output = new FileStream(unpacked, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+        await PartFileWriter.WriteAsync(
+            target,
+            async (output, ct) =>
             {
-                await input.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
-            }
-
-            File.Move(unpacked, target, overwrite: true);
-        }
-        catch
-        {
-            TryDelete(unpacked);
-            throw;
-        }
+                await using var input = await entry.OpenAsync(ct).ConfigureAwait(false);
+                await input.CopyToAsync(output, ct).ConfigureAwait(false);
+            },
+            cancellationToken,
+            suffix: ".unzip").ConfigureAwait(false);
     }
-
-    private async Task HandleFailureAsync(OpdsDownload download, OpdsDownloadFile file, string reason)
-    {
-        var now = _timeProvider.GetUtcNow();
-        var attempts = download.Attempts + 1;
-
-        if (attempts < MaxAttempts)
-        {
-            var delay = RetryDelays[Math.Min(attempts - 1, RetryDelays.Length - 1)];
-            _logger.LogWarning("{File}: {Reason} Trying again in {Delay} min.", file.Name, reason, delay.TotalMinutes);
-            await UpdateAsync(download with
-            {
-                State = OpdsDownloadState.Retrying,
-                Error = reason,
-                Attempts = attempts,
-                NextAttemptAt = now + delay,
-            }, OpdsDownloadState.Downloading).ConfigureAwait(false);
-            return;
-        }
-
-        var next = download.Fallback && file.Preference is { } rank
-            ? download.Files
-                .Where(f => !f.Wanted && !f.Failed && f.Preference > rank)
-                .OrderBy(f => f.Preference)
-                .FirstOrDefault()
-            : null;
-
-        if (next is not null)
-        {
-            _logger.LogWarning("{File} failed for good ({Reason}); downloading {Next} instead.", file.Name, reason, next.Name);
-            var files = Replace(download.Files, file, file with { Wanted = false, Failed = true });
-            files = Replace(files, next, next with { Wanted = true });
-            if (await UpdateAsync(download with
-                {
-                    Files = files,
-                    State = OpdsDownloadState.Queued,
-                    Error = $"{file.Name}: {reason} Trying {next.Name} instead.",
-                    Attempts = 0,
-                }, OpdsDownloadState.Downloading).ConfigureAwait(false))
-            {
-                _queue.Enqueue(download.ItemRef);
-            }
-
-            return;
-        }
-
-        _logger.LogError("{File} failed for good: {Reason}", file.Name, reason);
-        await UpdateAsync(download with { State = OpdsDownloadState.Failed, Error = reason, Attempts = attempts }, OpdsDownloadState.Downloading)
-            .ConfigureAwait(false);
-    }
-
-    /// <summary>Saves if the stored state is still <paramref name="expected"/>; <c>false</c> when a cancellation came first.</summary>
-    private Task<bool> UpdateAsync(OpdsDownload download, OpdsDownloadState expected) =>
-        _store.TryUpdateAsync(download with { UpdatedAt = _timeProvider.GetUtcNow() }, expected, CancellationToken.None);
 
     private static IReadOnlyList<OpdsDownloadFile> Replace(IReadOnlyList<OpdsDownloadFile> files, OpdsDownloadFile old, OpdsDownloadFile updated) =>
         files.Select(f => f.Name == old.Name ? updated : f).ToList();
 
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (IOException)
-        {
-            // Left behind; overwritten by the next attempt.
-        }
-    }
-
-    /// <summary>A stream that tells how much was written so far.</summary>
+    /// <summary>A non-owning stream wrapper that reports how many bytes have been written so far.</summary>
     private sealed class ProgressStream(Stream inner, Action<long> report) : Stream
     {
         private long _written;
@@ -294,22 +279,6 @@ public sealed class OpdsDownloadRunner
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                inner.Dispose();
-            }
-
-            base.Dispose(disposing);
-        }
-
-        public override async ValueTask DisposeAsync()
-        {
-            await inner.DisposeAsync().ConfigureAwait(false);
-            await base.DisposeAsync().ConfigureAwait(false);
-        }
 
         private void Advance(int count)
         {

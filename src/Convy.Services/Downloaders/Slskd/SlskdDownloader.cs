@@ -23,20 +23,41 @@ public sealed record PlacedTransfer(SlskdTransfer Transfer, string ItemRef, stri
 /// </summary>
 public sealed class SlskdDownloader : IDownloader
 {
+    public static readonly TimeSpan DefaultBatchDestinationTtl = TimeSpan.FromHours(6);
+    public const int DefaultMaxBatchDestinations = 4096;
+
+    private readonly record struct CachedDestination(string Destination, DateTimeOffset CachedAt);
+
     private readonly SlskdClient _client;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<SlskdDownloader> _logger;
+    private readonly TimeSpan _batchDestinationTtl;
+    private readonly int _maxBatchDestinations;
 
-    // Batch destinations never change; "" marks a batch without one.
-    private readonly ConcurrentDictionary<Guid, string> _batchDestinations = new();
+    private readonly ConcurrentDictionary<Guid, CachedDestination> _batchDestinations = new();
 
     private string? _downloadsPath;
 
     public SlskdDownloader(SlskdClient client, TimeProvider timeProvider, ILogger<SlskdDownloader> logger)
+        : this(client, timeProvider, logger, DefaultBatchDestinationTtl, DefaultMaxBatchDestinations)
     {
+    }
+
+    public SlskdDownloader(
+        SlskdClient client,
+        TimeProvider timeProvider,
+        ILogger<SlskdDownloader> logger,
+        TimeSpan batchDestinationTtl,
+        int maxBatchDestinations)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(batchDestinationTtl, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxBatchDestinations, 1);
+
         _client = client;
         _timeProvider = timeProvider;
         _logger = logger;
+        _batchDestinationTtl = batchDestinationTtl;
+        _maxBatchDestinations = maxBatchDestinations;
     }
 
     public string Provider => DownloadProviders.Slskd;
@@ -115,11 +136,20 @@ public sealed class SlskdDownloader : IDownloader
         var downloads = await GetDownloadsPathAsync(cancellationToken).ConfigureAwait(false);
         var users = await _client.GetDownloadsAsync(cancellationToken).ConfigureAwait(false);
 
+        var pollCache = new Dictionary<Guid, string?>();
+        var activeBatchIds = new HashSet<Guid>();
         var placed = new List<PlacedTransfer>();
         foreach (var transfer in users.SelectMany(Transfers))
         {
-            placed.Add(await PlaceAsync(transfer, downloads, cancellationToken).ConfigureAwait(false));
+            if (transfer.BatchId is { } batchId)
+            {
+                activeBatchIds.Add(batchId);
+            }
+
+            placed.Add(await PlaceAsync(transfer, downloads, pollCache, cancellationToken).ConfigureAwait(false));
         }
+
+        EvictStaleBatchDestinations(activeBatchIds, _timeProvider.GetUtcNow());
 
         return placed
             .GroupBy(p => p.ItemRef, StringComparer.Ordinal)
@@ -143,11 +173,15 @@ public sealed class SlskdDownloader : IDownloader
     /// Works out which item a transfer belongs to and where slskd stores its file: from the
     /// destination of its batch when Convy queued it, else from slskd's default layout.
     /// </summary>
-    public async Task<PlacedTransfer> PlaceAsync(SlskdTransfer transfer, string downloads, CancellationToken cancellationToken)
+    public Task<PlacedTransfer> PlaceAsync(SlskdTransfer transfer, string downloads, CancellationToken cancellationToken) =>
+        PlaceAsync(transfer, downloads, pollCache: null, cancellationToken);
+
+    private async Task<PlacedTransfer> PlaceAsync(
+        SlskdTransfer transfer, string downloads, Dictionary<Guid, string?>? pollCache, CancellationToken cancellationToken)
     {
         if (transfer.BatchId is { } batchId)
         {
-            var destination = await GetBatchDestinationAsync(batchId, cancellationToken).ConfigureAwait(false);
+            var destination = await GetBatchDestinationAsync(batchId, pollCache, cancellationToken).ConfigureAwait(false);
             if (SoulseekPaths.TryParseDestination(destination, transfer.Username, transfer.Filename, out var root, out var itemPath))
             {
                 return new PlacedTransfer(
@@ -238,10 +272,11 @@ public sealed class SlskdDownloader : IDownloader
         var downloads = await GetDownloadsPathAsync(cancellationToken).ConfigureAwait(false);
         var user = await _client.GetUserDownloadsAsync(username, cancellationToken).ConfigureAwait(false);
 
+        var pollCache = new Dictionary<Guid, string?>();
         var placed = new List<PlacedTransfer>();
         foreach (var transfer in Transfers(user))
         {
-            var candidate = await PlaceAsync(transfer, downloads, cancellationToken).ConfigureAwait(false);
+            var candidate = await PlaceAsync(transfer, downloads, pollCache, cancellationToken).ConfigureAwait(false);
             if (candidate.ItemRef == itemRef)
             {
                 placed.Add(candidate);
@@ -251,15 +286,91 @@ public sealed class SlskdDownloader : IDownloader
         return placed;
     }
 
-    private async Task<string?> GetBatchDestinationAsync(Guid batchId, CancellationToken cancellationToken)
+    private async Task<string?> GetBatchDestinationAsync(
+        Guid batchId, Dictionary<Guid, string?>? pollCache, CancellationToken cancellationToken)
     {
-        if (!_batchDestinations.TryGetValue(batchId, out var destination))
+        if (pollCache is not null && pollCache.TryGetValue(batchId, out var seenInPoll))
         {
-            destination = await _client.GetBatchDestinationAsync(batchId, cancellationToken).ConfigureAwait(false) ?? string.Empty;
-            _batchDestinations[batchId] = destination;
+            return seenInPoll;
         }
 
-        return destination.Length == 0 ? null : destination;
+        var now = _timeProvider.GetUtcNow();
+        if (_batchDestinations.TryGetValue(batchId, out var cached))
+        {
+            if (now - cached.CachedAt < _batchDestinationTtl)
+            {
+                if (pollCache is not null)
+                {
+                    pollCache[batchId] = cached.Destination;
+                }
+
+                return cached.Destination;
+            }
+
+            _batchDestinations.TryRemove(new KeyValuePair<Guid, CachedDestination>(batchId, cached));
+        }
+
+        var destination = await _client.GetBatchDestinationAsync(batchId, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(destination))
+        {
+            if (pollCache is not null)
+            {
+                pollCache[batchId] = null;
+            }
+
+            return null;
+        }
+
+        CacheBatchDestination(batchId, destination, _timeProvider.GetUtcNow());
+        if (pollCache is not null)
+        {
+            pollCache[batchId] = destination;
+        }
+
+        return destination;
+    }
+
+    private void CacheBatchDestination(Guid batchId, string destination, DateTimeOffset now)
+    {
+        if (!_batchDestinations.ContainsKey(batchId) && _batchDestinations.Count >= _maxBatchDestinations)
+        {
+            EvictForCapacity(now);
+        }
+
+        _batchDestinations[batchId] = new CachedDestination(destination, now);
+    }
+
+    private void EvictForCapacity(DateTimeOffset now)
+    {
+        foreach (var entry in _batchDestinations)
+        {
+            if (now - entry.Value.CachedAt >= _batchDestinationTtl)
+            {
+                _batchDestinations.TryRemove(entry);
+            }
+        }
+
+        var excess = _batchDestinations.Count - _maxBatchDestinations + 1;
+        if (excess <= 0)
+        {
+            return;
+        }
+
+        foreach (var oldest in _batchDestinations.OrderBy(e => e.Value.CachedAt).Take(excess).ToList())
+        {
+            _batchDestinations.TryRemove(oldest);
+        }
+    }
+
+    private void EvictStaleBatchDestinations(HashSet<Guid> activeBatchIds, DateTimeOffset now)
+    {
+        foreach (var entry in _batchDestinations)
+        {
+            if (!activeBatchIds.Contains(entry.Key) || now - entry.Value.CachedAt >= _batchDestinationTtl)
+            {
+                _batchDestinations.TryRemove(entry);
+            }
+        }
     }
 
     private async Task<string> GetDownloadsPathAsync(CancellationToken cancellationToken)
