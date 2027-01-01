@@ -47,21 +47,22 @@ namespace Convy.Services.Linking
 
         /// <summary>Creates the planned hard links; sources are relative to <paramref name="savePath"/>.</summary>
         public LinkOutcome LinkPlanned(string savePath, IEnumerable<PlannedLink> links) =>
-            PlacePlanned(savePath, links, _linker.Link, "link", "Linked");
+            PlacePlanned(savePath, links, _linker.Link, "link", "Linked", requireSameFile: true);
 
         /// <summary>
         /// Stages the planned files using copy-on-write reflinks with copy fallback so seeding
         /// files are isolated from in-place modification; sources are relative to <paramref name="savePath"/>.
         /// </summary>
         public LinkOutcome StagePlanned(string savePath, IEnumerable<PlannedLink> links) =>
-            PlacePlanned(savePath, links, _linker.CloneOrCopy, "stage", "Staged");
+            PlacePlanned(savePath, links, _linker.CloneOrCopy, "stage", "Staged", requireSameFile: false);
 
         private LinkOutcome PlacePlanned(
             string savePath,
             IEnumerable<PlannedLink> links,
             Action<string, string> place,
             string verb,
-            string pastTense)
+            string pastTense,
+            bool requireSameFile)
         {
             var newlyLinked = new List<string>();
             var errors = new List<string>();
@@ -73,11 +74,24 @@ namespace Convy.Services.Linking
                 var source = Path.Combine(savePath, name);
 
                 // Already on disk but not recorded (e.g. a crash between placing and
-                // saving). Record it instead of re-placing, which would fail with EEXIST.
+                // saving). For hard links, verify the destination refers to the same file
+                // as source; for isolated staged copies/reflinks, record directly.
                 if (_linker.Exists(dest))
                 {
-                    _logger.LogWarning("Destination already exists, recording without {Verb}ing: {Destination}", verb, dest);
-                    newlyLinked.Add(name);
+                    if (!requireSameFile || _linker.IsSameFile(source, dest))
+                    {
+                        _logger.LogWarning("Destination already exists, recording without {Verb}ing: {Destination}", verb, dest);
+                        newlyLinked.Add(name);
+                    }
+                    else
+                    {
+                        _logger.LogError(
+                            "Destination collision for {Source} -> {Destination}: existing file does not match source.",
+                            source, dest);
+                        errors.Add($"Destination already exists and does not match source '{source}': '{dest}'.");
+                        allLinked = false;
+                    }
+
                     continue;
                 }
 

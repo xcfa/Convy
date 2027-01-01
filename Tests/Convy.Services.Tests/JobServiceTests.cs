@@ -1,4 +1,5 @@
 using Convy.Services.Downloads;
+using Microsoft.EntityFrameworkCore;
 using Convy.Services.Jobs;
 using Convy.Sources;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -294,6 +295,19 @@ public sealed class JobServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SingleReleaseDownloaderFailureThrowsConvyRequestExceptionWithMessage()
+    {
+        _downloader.OnAdd = _ => throw new InvalidOperationException("qBittorrent rejected torrent");
+
+        var ex = await Assert.ThrowsAsync<ConvyRequestException>(
+            () => _service.StartAsync(Request(), CancellationToken.None));
+
+        Assert.Equal(ConvyErrorCode.DownloaderError, ex.Code);
+        Assert.Contains("qBittorrent rejected torrent", ex.Message);
+        Assert.Empty(_events.Changes);
+    }
+
+    [Fact]
     public async Task CancelStopsEveryUnfinishedReleaseWithOneEvent()
     {
         var started = await _service.StartAsync([Release("abc", "One"), Release("def", "Two")], CancellationToken.None);
@@ -476,26 +490,78 @@ public sealed class JobServiceTests : IDisposable
     [Fact]
     public async Task ConcurrentClaimAllowsOnlyOneWinner()
     {
-        var job = await SeedPostProcessingJobAsync(JobStatus.HandedOff, destination: "/data/media/music");
-
-        var tasks = Enumerable.Range(0, 4)
-            .Select(_ => Task.Run(async () =>
+        // Use a real file-backed SQLite database so each DbContext opens its own connection
+        // (sharing a single in-memory SqliteConnection across concurrent DbContexts is not thread-safe).
+        var dbPath = Path.Combine(Path.GetTempPath(), $"convy-concurrent-claim-{Guid.NewGuid():N}.db");
+        try
+        {
+            var connString = $"Data Source={dbPath}";
+            var dbFactory = new FileSqliteDbFactory(connString);
+            await using (var init = dbFactory.CreateDbContext())
             {
-                try
-                {
-                    await _service.ClaimProcessingAsync(job.JobId, force: false, CancellationToken.None);
-                    return true;
-                }
-                catch (JobStateConflictException)
-                {
-                    return false;
-                }
-            }))
-            .ToArray();
+                await init.Database.EnsureCreatedAsync();
+            }
 
-        var results = await Task.WhenAll(tasks);
-        Assert.Equal(1, results.Count(r => r));
-        Assert.Equal(3, results.Count(r => !r));
+            var store = new EfJobStore(dbFactory);
+            var service = new JobService(
+                new DownloaderResolver([_downloader]),
+                _rules,
+                store,
+                new JobTransitions(store, _events),
+                _fs,
+                _fs,
+                new StaticOptions<JobOptions>(_options),
+                _time,
+                NullLogger<JobService>.Instance);
+
+            var now = _time.Now;
+            var created = await store.CreateAsync(new JobRecord
+            {
+                Id = 0,
+                Provider = DownloadProviders.QBittorrent,
+                ItemRef = Guid.NewGuid().ToString("N"),
+                Category = "music",
+                Title = "Concurrent Album",
+                Status = JobStatus.HandedOff,
+                Rule = "music",
+                Instruction = "Tag with beets.",
+                TargetPath = "/data/processing/j_1",
+                Destination = "/data/media/music",
+                LastProgressAt = now,
+                CreatedAt = now,
+                UpdatedAt = now,
+            }, CancellationToken.None);
+
+            var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tasks = Enumerable.Range(0, 4)
+                .Select(_ => Task.Run(async () =>
+                {
+                    await barrier.Task;
+                    try
+                    {
+                        await service.ClaimProcessingAsync(created.JobId, force: false, CancellationToken.None);
+                        return true;
+                    }
+                    catch (JobStateConflictException)
+                    {
+                        return false;
+                    }
+                }))
+                .ToArray();
+
+            barrier.SetResult();
+            var results = await Task.WhenAll(tasks);
+            Assert.Equal(1, results.Count(r => r));
+            Assert.Equal(3, results.Count(r => !r));
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (File.Exists(dbPath))
+            {
+                File.Delete(dbPath);
+            }
+        }
     }
 
     [Fact]
@@ -673,6 +739,17 @@ public sealed class JobServiceTests : IDisposable
         var withPath = created with { TargetPath = $"/data/processing/{created.JobId}" };
         Assert.True(await _store.TryUpdateAsync(withPath, status, CancellationToken.None));
         return withPath;
+    }
+
+    private sealed class FileSqliteDbFactory(string connectionString) : IDbContextFactory<Convy.Data.Context.ConvyDbContext>
+    {
+        private readonly DbContextOptions<Convy.Data.Context.ConvyDbContext> _options =
+            new DbContextOptionsBuilder<Convy.Data.Context.ConvyDbContext>()
+                .UseSqlite(connectionString)
+                .AddInterceptors(new Convy.Data.Context.SqlitePragmaConnectionInterceptor())
+                .Options;
+
+        public Convy.Data.Context.ConvyDbContext CreateDbContext() => new(_options);
     }
 
     private sealed class HangingDownloader(string provider, Protocol protocol) : IDownloader

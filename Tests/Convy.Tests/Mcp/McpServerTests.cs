@@ -776,5 +776,21 @@ public sealed class McpServerTests : IAsyncLifetime
         public void Link(string source, string destination) { }
         public void CloneOrCopy(string source, string destination) { }
         public void DeleteDirectory(string path) { }
+        public bool IsSameFile(string source, string destination) => false;
+    }
+
+    [Fact]
+    public void SearchToolDescriptionDocumentsChallengeAndProperties()
+    {
+        var method = typeof(ConvyMcpTools).GetMethod(nameof(ConvyMcpTools.Search));
+        Assert.NotNull(method);
+        var description = method!
+            .GetCustomAttributes(typeof(System.ComponentModel.DescriptionAttribute), inherit: false)
+            .OfType<System.ComponentModel.DescriptionAttribute>()
+            .Single()
+            .Description;
+
+        Assert.Contains("challenge", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("properties", description, StringComparison.OrdinalIgnoreCase);
     }
 }

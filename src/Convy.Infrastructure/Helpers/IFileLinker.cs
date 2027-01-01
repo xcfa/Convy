@@ -28,5 +28,12 @@ namespace Convy.Infrastructure.Helpers
         /// directory does not exist.
         /// </summary>
         void DeleteDirectory(string path);
+
+        /// <summary>
+        /// Whether <paramref name="source"/> and <paramref name="destination"/> resolve to the
+        /// same underlying file (same device/inode on Unix, same volume/file index on Windows,
+        /// or same byte length when OS file-identity lookup is unavailable).
+        /// </summary>
+        bool IsSameFile(string source, string destination);
     }
 }

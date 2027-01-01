@@ -62,6 +62,7 @@ internal sealed class FakeFileSystem : IFileSystemInspector, IFileLinker
     public List<string> DeletedDirectories { get; } = [];
     public HashSet<string> FailingSources { get; } = new(StringComparer.Ordinal);
     public Exception? DeleteFailure { get; set; }
+    public HashSet<(string Source, string Destination)> DifferentFiles { get; } = [];
     public long? FreeSpace { get; set; }
 
     /// <summary>Symbolic links: path prefix -> real path.</summary>
@@ -128,6 +129,13 @@ internal sealed class FakeFileSystem : IFileSystemInspector, IFileLinker
         DeletedDirectories.Add(norm);
         Directories.RemoveWhere(d => d == norm || d.StartsWith(norm + "/", StringComparison.Ordinal));
         Files.RemoveWhere(f => f.StartsWith(norm + "/", StringComparison.Ordinal));
+    }
+
+    public bool IsSameFile(string source, string destination)
+    {
+        var s = Norm(source);
+        var d = Norm(destination);
+        return Files.Contains(s) && Files.Contains(d) && !DifferentFiles.Contains((s, d));
     }
 
     private void AddParentDirectories(string normalizedFilePath)

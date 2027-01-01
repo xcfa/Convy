@@ -214,7 +214,7 @@ public sealed class JobService
             {
                 started.Add(await AddAsync(release, rules, cancellationToken).ConfigureAwait(false));
             }
-            catch (Exception ex) when (ex is not OperationCanceledException && requests.Count > 1)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogWarning(ex, "{Provider} did not accept '{Title}'.", release.Downloader.Provider, release.Request.Title);
                 failed.Add(new FailedRelease(release.Request, ex.Message));

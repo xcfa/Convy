@@ -279,6 +279,7 @@ public sealed class ProcessingApiTests : IAsyncLifetime
         public bool Exists(string path) => false;
         public void Link(string source, string destination) { }
         public void CloneOrCopy(string source, string destination) { }
+        public bool IsSameFile(string source, string destination) => false;
 
         public void DeleteDirectory(string path)
         {

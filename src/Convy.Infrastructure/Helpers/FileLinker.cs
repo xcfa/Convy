@@ -37,5 +37,8 @@ namespace Convy.Infrastructure.Helpers
                 Directory.Delete(path, recursive: true);
             }
         }
+
+        public bool IsSameFile(string source, string destination) =>
+            NativeLink.IsSameFile(source, destination);
     }
 }

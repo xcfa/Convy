@@ -47,6 +47,7 @@ public sealed class SyncCycleService
 
     private long _lastRulesVersion;
     private bool _storageCheckPending = true;
+    private readonly Dictionary<(string Provider, string ItemRef), int> _manualAttempts = new();
 
     public SyncCycleService(
         IDownloaderResolver downloaders,
@@ -111,6 +112,7 @@ public sealed class SyncCycleService
             // Rules changed: forget skipped items so they are re-emitted below and
             // re-evaluated against the new rules.
             await _tracker.ClearSkippedAsync(cancellationToken).ConfigureAwait(false);
+            _manualAttempts.Clear();
             _lastRulesVersion = rules.Version;
             _storageCheckPending = true;
         }
@@ -199,6 +201,20 @@ public sealed class SyncCycleService
             return (items.Count, 0);
         }
 
+        // Unmatched changes may belong to a terminal (Completed/Failed) job excluded from
+        // GetPlacementJobsAsync; look them up so they do not fall back to manual placement
+        // after a restart or rules reload.
+        var unmatched = work.Where(itemRef => !jobsByItem.ContainsKey(itemRef)).ToList();
+        if (unmatched.Count > 0)
+        {
+            var terminalJobs = await _jobStore.GetLatestByItemRefsAsync(provider, unmatched, cancellationToken)
+                .ConfigureAwait(false);
+            foreach (var (itemRef, job) in terminalJobs)
+            {
+                jobsByItem.TryAdd(itemRef, job);
+            }
+        }
+
         _logger.LogInformation("{Count} {Provider} change(s) to process.", work.Count, provider);
 
         await using var context = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
@@ -210,24 +226,39 @@ public sealed class SyncCycleService
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            var isJob = jobsByItem.TryGetValue(itemRef, out var job);
+            var manualKey = (provider, itemRef);
+
             try
             {
-                var outcome = jobsByItem.TryGetValue(itemRef, out var job)
-                    ? await ProcessJobAsync(downloader, context, job, rules, webhookBatch, cancellationToken).ConfigureAwait(false)
+                var outcome = isJob
+                    ? await ProcessJobAsync(downloader, context, job!, rules, webhookBatch, cancellationToken).ConfigureAwait(false)
                     : await ProcessManualAsync(downloader, context, itemRef, rules, webhookBatch, cancellationToken).ConfigureAwait(false);
 
                 switch (outcome)
                 {
                     case ProcessOutcome.Handled:
+                        if (!isJob)
+                        {
+                            _manualAttempts.Remove(manualKey);
+                        }
                         processed.Add(itemRef);
                         break;
 
                     case ProcessOutcome.NoMatch:
+                        if (!isJob)
+                        {
+                            _manualAttempts.Remove(manualKey);
+                        }
                         skipped.Add(itemRef);
                         break;
 
                     case ProcessOutcome.Retry:
-                        // Neither confirmed nor skipped -> re-emitted on a later cycle.
+                        if (!isJob && RecordManualFailure(provider, itemRef))
+                        {
+                            skipped.Add(itemRef);
+                        }
+                        // Otherwise neither confirmed nor skipped -> re-emitted on a later cycle.
                         break;
                 }
             }
@@ -241,6 +272,11 @@ public sealed class SyncCycleService
                 // advance this item's baseline.
                 _logger.LogError(ex, "Failed to process {Provider} item {ItemRef}.", provider, itemRef);
                 webhookBatch.Errors.Add(new WebhookError(itemRef, ex.Message));
+
+                if (!isJob && RecordManualFailure(provider, itemRef))
+                {
+                    skipped.Add(itemRef);
+                }
             }
         }
 
@@ -316,6 +352,11 @@ public sealed class SyncCycleService
         WebhookBatch webhookBatch,
         CancellationToken cancellationToken)
     {
+        if (job.Status == JobStatus.Completed)
+        {
+            return ProcessOutcome.Handled;
+        }
+
         if (job.Status == JobStatus.Failed)
         {
             // A failed job is not placed automatically; it is re-evaluated after a rules
@@ -778,6 +819,24 @@ public sealed class SyncCycleService
         }
 
         return properties;
+    }
+
+    private bool RecordManualFailure(string provider, string itemRef)
+    {
+        var key = (provider, itemRef);
+        var attempts = _manualAttempts.GetValueOrDefault(key) + 1;
+        var maxAttempts = Math.Max(1, _jobOptions.CurrentValue.MaxPlacementAttempts);
+        if (attempts >= maxAttempts)
+        {
+            _manualAttempts.Remove(key);
+            _logger.LogWarning(
+                "{Provider} item {ItemRef}: manual placement failed after {Attempts} attempt(s); marking skipped.",
+                provider, itemRef, attempts);
+            return true;
+        }
+
+        _manualAttempts[key] = attempts;
+        return false;
     }
 
     private enum ProcessOutcome

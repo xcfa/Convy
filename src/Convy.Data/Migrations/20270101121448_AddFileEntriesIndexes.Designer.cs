@@ -11,8 +11,8 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace Convy.Data.Migrations
 {
     [DbContext(typeof(ConvyDbContext))]
-    [Migration("20270101120000_WidenJobStatus")]
-    partial class WidenJobStatus
+    [Migration("20270101121448_AddFileEntriesIndexes")]
+    partial class AddFileEntriesIndexes
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -70,6 +70,10 @@ namespace Convy.Data.Migrations
                         .HasColumnType("TEXT");
 
                     b.HasKey("Provider", "InfoHash", "FilePath", "TargetPath");
+
+                    b.HasIndex("LinkedDate");
+
+                    b.HasIndex("InfoHash", "LinkedDate");
 
                     b.ToTable("FileEntries");
                 });
@@ -275,7 +279,7 @@ namespace Convy.Data.Migrations
                     b.Property<string>("Status")
                         .IsConcurrencyToken()
                         .IsRequired()
-                        .HasMaxLength(32)
+                        .HasMaxLength(16)
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Subpath")

@@ -71,8 +71,9 @@ public sealed class ConvyMcpTools
         OpenWorld = true,
         UseStructuredContent = true,
         OutputSchemaType = typeof(SearchResponse))]
-    [Description("Searches the first batch of the category's sources with every title variant. Returns search_id, paged results, " +
-                 "a status per searched source (ok, empty, timeout, auth_failed, error), offset/next_offset, has_more_sources and has_more. " +
+    [Description("Searches the first batch of the category's sources with every title variant. Returns search_id, paged results " +
+                 "(with optional source properties), a status per searched source (ok, empty, timeout, auth_failed, challenge, error; " +
+                 "challenge includes challenge_url and challenge_id when available), offset/next_offset, has_more_sources and has_more. " +
                  "If more results or sources exist (has_more is true), call search_next. File lists are not included: use list_files.")]
     public Task<CallToolResult> Search(
         [Description("Category id from get_categories.")] string category,
