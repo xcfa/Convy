@@ -83,9 +83,9 @@ public static class ConvyPipelineExtensions
         // of the request (Ui:PublicUrl).
         app.UseConvyUi();
 
-        // In dev/containers we expose plain HTTP and test over it (Postman/Swagger); redirecting
-        // to HTTPS here would bounce those calls to a port that isn't mapped outside the container.
-        if (!app.Environment.IsDevelopment())
+        // In dev/containers/tests we expose plain HTTP and test over it (Postman/Swagger/TestServer);
+        // redirecting to HTTPS here would bounce those calls to an unmapped port or log warnings.
+        if (!app.Environment.IsDevelopment() && !app.Environment.IsEnvironment("Testing"))
         {
             app.UseHttpsRedirection();
         }

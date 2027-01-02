@@ -4,6 +4,7 @@ using Convy.Ui;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Serilog;
 using Serilog.Events;
 
@@ -41,16 +42,29 @@ public static class ConvyConfigurationExtensions
         var logBuffer = new LogBuffer();
         builder.Services.AddSingleton(logBuffer);
 
+        var isTesting = builder.Environment.IsEnvironment("Testing");
+
         // Console and baseline levels are configured here so Docker stdout always works,
         // even if the config file is missing. File sinks and Seq are added from the
         // `Serilog` section of configuration.yml via ReadFrom.Configuration.
-        builder.Host.UseSerilog((context, loggerConfiguration) => loggerConfiguration
-            .MinimumLevel.Information()
-            .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
-            .Enrich.FromLogContext()
-            .WriteTo.Console(outputTemplate: ConsoleOutputTemplate)
-            .WriteTo.Sink(new LogBufferSink(logBuffer))
-            .ReadFrom.Configuration(context.Configuration));
+        // In the Testing environment we skip ReadFrom.Configuration (no /var/log/convy/*
+        // file sinks) and preserve the static Log.Logger so parallel test hosts do not clash.
+        builder.Host.UseSerilog(
+            (context, loggerConfiguration) =>
+            {
+                loggerConfiguration
+                    .MinimumLevel.Information()
+                    .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+                    .Enrich.FromLogContext()
+                    .WriteTo.Console(outputTemplate: ConsoleOutputTemplate)
+                    .WriteTo.Sink(new LogBufferSink(logBuffer));
+
+                if (!isTesting)
+                {
+                    loggerConfiguration.ReadFrom.Configuration(context.Configuration);
+                }
+            },
+            preserveStaticLogger: isTesting);
 
         return builder;
     }
