@@ -40,14 +40,14 @@ public static class ConvyPipelineExtensions
         // Extensions load once, before the sources are first listed; a broken package is logged and skipped.
         var extensions = app.Services.GetRequiredService<ExtensionHost>();
         extensions.LoadAll();
-        var galleryDownloadsPath = app.Services.GetRequiredService<IOptions<GalleryOptions>>().Value.DownloadsPath;
+        var galleryDownloadsPath = app.Services.GetRequiredService<IOptionsMonitor<GalleryOptions>>().CurrentValue.DownloadsPath;
         if (extensions.Extensions.Count > 0 && string.IsNullOrWhiteSpace(galleryDownloadsPath))
         {
             app.Logger.LogWarning("gallery.downloads_path is not set: galleries can be found but not downloaded.");
         }
 
-        // Load DB-backed settings now that the table exists — async, so startup never
-        // blocks on the database. Subsequent writes refresh it via UserSettingsService.
+        // Refresh DB-backed settings after migrations complete (and enable WAL on the settings
+        // database). Subsequent writes refresh it via UserSettingsService.
         if (dbConfigSource.Provider is not null)
         {
             await dbConfigSource.Provider.ReloadAsync();

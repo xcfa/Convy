@@ -3,6 +3,7 @@ using Convy.Services.Downloaders.BuiltIn;
 using Convy.Services.Downloads;
 using Convy.Sources;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace Convy.Services.Downloaders.Opds;
 
@@ -17,8 +18,8 @@ public sealed class OpdsDownloader : BuiltInDownloaderBase<OpdsDownload>
     private readonly ILogger<OpdsDownloader> _logger;
 
     public OpdsDownloader(
-        string downloadsPath, IOpdsDownloadStore store, OpdsDownloadQueue queue, TimeProvider timeProvider, ILogger<OpdsDownloader> logger)
-        : base(downloadsPath, store, queue, timeProvider)
+        IOptionsMonitor<OpdsOptions> options, IOpdsDownloadStore store, OpdsDownloadQueue queue, TimeProvider timeProvider, ILogger<OpdsDownloader> logger)
+        : base(() => options.CurrentValue.DownloadsPath, store, queue, timeProvider)
     {
         _logger = logger;
     }
@@ -38,7 +39,8 @@ public sealed class OpdsDownloader : BuiltInDownloaderBase<OpdsDownload>
             return itemRef;
         }
 
-        var savePath = Path.Combine(DownloadsPath, book.CatalogId, book.BookKey);
+        var downloadsPath = GetRequiredDownloadsPath("opds.downloads_path");
+        var savePath = Path.Combine(downloadsPath, book.CatalogId, book.BookKey);
 
         // Without a selection: the best ranked format (or the only one there is), with fallback.
         var best = book.Files.Where(f => f.Preference is not null).MinBy(f => f.Preference) ?? book.Files.FirstOrDefault();

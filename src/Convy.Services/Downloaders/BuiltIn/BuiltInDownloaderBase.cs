@@ -11,23 +11,32 @@ public abstract class BuiltInDownloaderBase<TDownload> : IDownloader
     where TDownload : class, IBuiltInDownload
 {
     private const int MaxCancelAttempts = 5;
+    private readonly Func<string?> _getDownloadsPath;
 
     protected BuiltInDownloaderBase(
-        string downloadsPath,
+        Func<string?> getDownloadsPath,
         IBuiltInDownloadStore<TDownload> store,
         WorkQueue queue,
         TimeProvider timeProvider)
     {
-        DownloadsPath = downloadsPath;
+        _getDownloadsPath = getDownloadsPath;
         Store = store;
         Queue = queue;
         TimeProvider = timeProvider;
     }
 
-    protected string DownloadsPath { get; }
     protected IBuiltInDownloadStore<TDownload> Store { get; }
     protected WorkQueue Queue { get; }
     protected TimeProvider TimeProvider { get; }
+
+    protected string? TryGetDownloadsPath()
+    {
+        var path = _getDownloadsPath();
+        return string.IsNullOrWhiteSpace(path) ? null : path.Trim();
+    }
+
+    protected string GetRequiredDownloadsPath(string settingName) =>
+        TryGetDownloadsPath() ?? throw new InvalidOperationException($"{settingName} is not configured.");
 
     public abstract string Provider { get; }
 
@@ -71,10 +80,10 @@ public abstract class BuiltInDownloaderBase<TDownload> : IDownloader
     }
 
     public Task<IReadOnlyList<string>> GetDownloadDirectoriesAsync(CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<string>>([DownloadsPath]);
+        Task.FromResult<IReadOnlyList<string>>(TryGetDownloadsPath() is { } path ? [path] : []);
 
     public Task<string?> GetDownloadDirectoryAsync(AddOptions options, CancellationToken cancellationToken) =>
-        Task.FromResult<string?>(DownloadsPath);
+        Task.FromResult(TryGetDownloadsPath());
 
     protected abstract DownloadItem ToItem(TDownload download);
 

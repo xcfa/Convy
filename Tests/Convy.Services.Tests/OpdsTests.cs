@@ -31,6 +31,7 @@ public sealed class OpdsDownloaderTests : IDisposable
     private readonly FakeTime _time = new();
     private readonly FakeSiteHandler _handler = new();
     private readonly string _downloads = Path.Combine(Path.GetTempPath(), $"convy-opds-{Guid.NewGuid():N}");
+    private readonly MutableOptions<OpdsOptions> _options;
     private readonly ExtensionHost _host;
     private readonly SourceRegistry _sources;
     private readonly EfOpdsDownloadStore _store;
@@ -41,10 +42,11 @@ public sealed class OpdsDownloaderTests : IDisposable
     public OpdsDownloaderTests()
     {
         // The books come from the test catalog of a package of Convy's own API, which Convy fetches them for.
+        _options = new MutableOptions<OpdsOptions>(new OpdsOptions { DownloadsPath = _downloads });
         _host = Extensions.ContentHost(_handler);
         _sources = new SourceRegistry([_host], Media.Health(), _time, NullLogger<SourceRegistry>.Instance);
         _store = new EfOpdsDownloadStore(_db);
-        _downloader = new OpdsDownloader(_downloads, _store, _queue, _time, NullLogger<OpdsDownloader>.Instance);
+        _downloader = new OpdsDownloader(_options, _store, _queue, _time, NullLogger<OpdsDownloader>.Instance);
         _runner = new OpdsDownloadRunner(_store, _sources, _queue, _time, NullLogger<OpdsDownloadRunner>.Instance);
     }
 
@@ -259,6 +261,32 @@ public sealed class OpdsDownloaderTests : IDisposable
     }
 
     [Fact]
+    public async Task PicksUpUpdatedDownloadsPathFromOptionsMonitor()
+    {
+        var updatedPath = Path.Combine(Path.GetTempPath(), $"convy-opds-new-{Guid.NewGuid():N}");
+        try
+        {
+            Assert.Equal(_downloads, await _downloader.GetDownloadDirectoryAsync(new AddOptions(null), CancellationToken.None));
+
+            _options.Update(new OpdsOptions { DownloadsPath = updatedPath });
+
+            Assert.Equal(updatedPath, await _downloader.GetDownloadDirectoryAsync(new AddOptions(null), CancellationToken.None));
+            Assert.Equal([updatedPath], await _downloader.GetDownloadDirectoriesAsync(CancellationToken.None));
+
+            var itemRef = await _downloader.AddAsync(Book(), FileSelection.All, new AddOptions(null), CancellationToken.None);
+            var stored = (await _store.GetAsync(itemRef, CancellationToken.None))!;
+            Assert.Equal(Path.Combine(updatedPath, "test-books", "b5"), stored.SavePath);
+        }
+        finally
+        {
+            if (Directory.Exists(updatedPath))
+            {
+                Directory.Delete(updatedPath, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public async Task GetDownloadDirectoriesAsyncDoesNotCreateMissingDirectory()
     {
         Assert.False(Directory.Exists(_downloads));
@@ -273,7 +301,7 @@ public sealed class OpdsDownloaderTests : IDisposable
     public async Task CancelAsyncRetriesOnOptimisticConcurrencyContention()
     {
         var contendingStore = new ContendingOpdsStore(_store, failuresBeforeSuccess: 2);
-        var downloader = new OpdsDownloader(_downloads, contendingStore, _queue, _time, NullLogger<OpdsDownloader>.Instance);
+        var downloader = new OpdsDownloader(_options, contendingStore, _queue, _time, NullLogger<OpdsDownloader>.Instance);
         var itemRef = await downloader.AddAsync(Book(), FileSelection.All, new AddOptions(null), CancellationToken.None);
 
         await downloader.CancelAsync(itemRef, CancellationToken.None);

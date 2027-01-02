@@ -65,7 +65,9 @@ public class TorrentMetadataTests
         return new BDictionary { ["announce"] = new BString("http://tracker/announce"), ["info"] = info }.EncodeAsBytes();
     }
 
-    private static readonly TorrentMetadataService Service = new(new TorrentMetadataOptions(), NullLogger<TorrentMetadataService>.Instance);
+    private static readonly TorrentMetadataService Service = new(
+        new StaticOptions<TorrentMetadataOptions>(new TorrentMetadataOptions()),
+        NullLogger<TorrentMetadataService>.Instance);
 
     [Fact]
     public void ParsesMultiFileTorrentRelativeToItsRootAndSkipsPadding()
@@ -100,4 +102,55 @@ public class TorrentMetadataTests
     [Fact]
     public void RejectsGarbage() =>
         Assert.Throws<InvalidDataException>(() => Service.Parse("<html>login</html>"u8.ToArray()));
+
+    [Fact]
+    public async Task RecyclesEngineWhenOptionsChange()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"convy-tm-{Guid.NewGuid():N}");
+        var cacheA = Path.Combine(root, "cache-a");
+        var cacheB = Path.Combine(root, "cache-b");
+        var options = new MutableOptions<TorrentMetadataOptions>(new TorrentMetadataOptions
+        {
+            CacheDirectory = cacheA,
+            DhtPort = 0,
+        });
+
+        await using var service = new TorrentMetadataService(options, NullLogger<TorrentMetadataService>.Instance);
+        var magnet = MagnetUri.Create(new string('a', 40), "test");
+
+        try
+        {
+            using (var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50)))
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.FetchAsync(magnet, cts.Token));
+            }
+
+            Assert.True(Directory.Exists(cacheA));
+            Assert.False(Directory.Exists(cacheB));
+
+            // Updating options marks the engine stale without eagerly creating the new engine while idle.
+            options.Update(new TorrentMetadataOptions
+            {
+                CacheDirectory = cacheB,
+                DhtPort = 0,
+            });
+            Assert.False(Directory.Exists(cacheB));
+
+            // Next fetch stops/disposes the old engine and builds a new one using the updated CacheDirectory.
+            using (var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50)))
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.FetchAsync(magnet, cts.Token));
+            }
+
+            Assert.True(Directory.Exists(cacheB));
+        }
+        finally
+        {
+            await service.DisposeAsync();
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
 }

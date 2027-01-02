@@ -94,13 +94,20 @@ public class SoulseekPathsTests
 internal sealed class FakeSlskd : HttpMessageHandler
 {
     public List<(string Method, string Path, string? Body)> Requests { get; } = [];
+    public List<(string Method, Uri Uri, string? ApiKey, string? Body)> DetailedRequests { get; } = [];
     public Func<string, string, string?, HttpResponseMessage> Respond { get; set; } = (_, _, _) => Json("[]");
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
         var path = request.RequestUri!.PathAndQuery;
-        lock (Requests) Requests.Add((request.Method.Method, path, body));
+        var apiKey = request.Headers.TryGetValues("X-API-Key", out var keys) ? keys.FirstOrDefault() : null;
+        lock (Requests)
+        {
+            Requests.Add((request.Method.Method, path, body));
+            DetailedRequests.Add((request.Method.Method, request.RequestUri!, apiKey, body));
+        }
+
         return Respond(request.Method.Method, path, body);
     }
 
@@ -108,8 +115,15 @@ internal sealed class FakeSlskd : HttpMessageHandler
         new(code) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
 
     public static SlskdClient Client(FakeSlskd handler, string? downloadsPath = "/data/slskd") =>
-        new(new HttpClient(handler) { BaseAddress = new Uri("http://slskd:5030/api/v0/") },
-            new SlskdOptions { Url = "http://slskd:5030", ApiKey = "k", DownloadsPath = downloadsPath });
+        Client(handler, new StaticOptions<SlskdOptions>(new SlskdOptions
+        {
+            Url = "http://slskd:5030",
+            ApiKey = "k",
+            DownloadsPath = downloadsPath,
+        }));
+
+    public static SlskdClient Client(FakeSlskd handler, Microsoft.Extensions.Options.IOptionsMonitor<SlskdOptions> options) =>
+        new(new HttpClient(handler), options);
 
     public static string Escape(string value) => JsonSerializer.Serialize(value)[1..^1];
 }
@@ -305,6 +319,88 @@ public class SlskdDownloaderTests
         await downloader.GetItemsAsync(CancellationToken.None);
 
         Assert.Single(http.Requests, r => r.Path.Contains("/batches/"));
+    }
+
+    [Fact]
+    public async Task ClientPicksUpUpdatedUrlAndApiKeyFromOptionsMonitor()
+    {
+        var http = new FakeSlskd { Respond = (_, _, _) => FakeSlskd.Json("[]") };
+        var options = new MutableOptions<SlskdOptions>(new SlskdOptions
+        {
+            Url = "http://slskd-a:5030",
+            ApiKey = "key-a",
+        });
+        var client = FakeSlskd.Client(http, options);
+
+        await client.GetDownloadsAsync(CancellationToken.None);
+
+        options.Update(new SlskdOptions
+        {
+            Url = "http://slskd-b:6040/",
+            ApiKey = "key-b",
+        });
+
+        await client.GetDownloadsAsync(CancellationToken.None);
+
+        Assert.Equal(2, http.DetailedRequests.Count);
+        Assert.Equal("http://slskd-a:5030/api/v0/transfers/downloads", http.DetailedRequests[0].Uri.AbsoluteUri);
+        Assert.Equal("key-a", http.DetailedRequests[0].ApiKey);
+        Assert.Equal("http://slskd-b:6040/api/v0/transfers/downloads", http.DetailedRequests[1].Uri.AbsoluteUri);
+        Assert.Equal("key-b", http.DetailedRequests[1].ApiKey);
+    }
+
+    [Fact]
+    public async Task DownloaderPicksUpUpdatedDownloadsPathAndInvalidatesDiscoveredFallbackWhenUrlChanges()
+    {
+        var optionsCalls = 0;
+        var http = new FakeSlskd
+        {
+            Respond = (method, path, _) => (method, path) switch
+            {
+                ("GET", "/api/v0/options") => FakeSlskd.Json(
+                    $$$"""{"directories":{"downloads":"/discovered-{{{++optionsCalls}}}"}}"""),
+                _ => FakeSlskd.Json("[]"),
+            },
+        };
+        var options = new MutableOptions<SlskdOptions>(new SlskdOptions
+        {
+            Url = "http://slskd-a:5030",
+            ApiKey = "k",
+            DownloadsPath = "/configured-a",
+        });
+        var downloader = new SlskdDownloader(FakeSlskd.Client(http, options), _time, NullLogger<SlskdDownloader>.Instance);
+
+        Assert.Equal("/configured-a", await downloader.GetDownloadDirectoryAsync(new AddOptions(null), CancellationToken.None));
+
+        // Live configured DownloadsPath update takes effect immediately.
+        options.Update(new SlskdOptions
+        {
+            Url = "http://slskd-a:5030",
+            ApiKey = "k",
+            DownloadsPath = "/configured-b",
+        });
+        Assert.Equal("/configured-b", await downloader.GetDownloadDirectoryAsync(new AddOptions(null), CancellationToken.None));
+
+        // Clearing DownloadsPath falls back to API discovery and caches per URL.
+        options.Update(new SlskdOptions
+        {
+            Url = "http://slskd-a:5030",
+            ApiKey = "k",
+            DownloadsPath = null,
+        });
+        Assert.Equal("/discovered-1", await downloader.GetDownloadDirectoryAsync(new AddOptions(null), CancellationToken.None));
+        Assert.Equal("/discovered-1", await downloader.GetDownloadDirectoryAsync(new AddOptions(null), CancellationToken.None));
+        Assert.Equal(1, optionsCalls);
+
+        // Changing Url invalidates the API-discovered fallback cache.
+        options.Update(new SlskdOptions
+        {
+            Url = "http://slskd-b:5030",
+            ApiKey = "k",
+            DownloadsPath = null,
+        });
+        Assert.Equal("/discovered-2", await downloader.GetDownloadDirectoryAsync(new AddOptions(null), CancellationToken.None));
+        Assert.Equal(2, optionsCalls);
     }
 
     [Fact]

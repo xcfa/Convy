@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.Options;
 
 namespace Convy.Sources.Slskd;
 
@@ -66,14 +67,15 @@ public sealed class SlskdClient
     };
 
     private readonly HttpClient _http;
+    private readonly IOptionsMonitor<SlskdOptions> _options;
 
-    public SlskdClient(HttpClient http, SlskdOptions options)
+    public SlskdClient(HttpClient http, IOptionsMonitor<SlskdOptions> options)
     {
         _http = http;
-        Options = options;
+        _options = options;
     }
 
-    public SlskdOptions Options { get; }
+    public SlskdOptions Options => _options.CurrentValue;
 
     /// <summary>
     /// Queues downloads from one user as a batch (slskd 0.26+) stored under
@@ -139,8 +141,24 @@ public sealed class SlskdClient
     private async Task<T?> SendAsync<T>(
         HttpMethod method, string path, object? body, CancellationToken cancellationToken, bool notFoundIsNull = false)
     {
-        using var request = new HttpRequestMessage(method, path);
-        request.Headers.Add("X-API-Key", Options.ApiKey);
+        var current = _options.CurrentValue;
+        Uri requestUri;
+        if (!string.IsNullOrWhiteSpace(current.Url))
+        {
+            var baseUri = new Uri(current.Url.TrimEnd('/') + "/api/v0/");
+            requestUri = new Uri(baseUri, path);
+        }
+        else if (_http.BaseAddress is not null)
+        {
+            requestUri = new Uri(_http.BaseAddress, path);
+        }
+        else
+        {
+            throw new InvalidOperationException("slskd URL is not configured; set Slskd:Url (SLSKD__URL).");
+        }
+
+        using var request = new HttpRequestMessage(method, requestUri);
+        request.Headers.Add("X-API-Key", current.ApiKey ?? string.Empty);
         if (body is not null)
         {
             request.Content = JsonContent.Create(body, options: Json);

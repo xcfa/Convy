@@ -5,6 +5,7 @@ using Convy.Services.Downloaders.BuiltIn;
 using Convy.Services.Downloads;
 using Convy.Sources;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace Convy.Services.Downloaders.Gallery;
 
@@ -19,8 +20,8 @@ public sealed class GalleryDownloader : BuiltInDownloaderBase<GalleryDownload>
     private readonly ILogger<GalleryDownloader> _logger;
 
     public GalleryDownloader(
-        string downloadsPath, IGalleryDownloadStore store, GalleryDownloadQueue queue, TimeProvider timeProvider, ILogger<GalleryDownloader> logger)
-        : base(downloadsPath, store, queue, timeProvider)
+        IOptionsMonitor<GalleryOptions> options, IGalleryDownloadStore store, GalleryDownloadQueue queue, TimeProvider timeProvider, ILogger<GalleryDownloader> logger)
+        : base(() => options.CurrentValue.DownloadsPath, store, queue, timeProvider)
     {
         _logger = logger;
     }
@@ -37,6 +38,7 @@ public sealed class GalleryDownloader : BuiltInDownloaderBase<GalleryDownload>
             throw new ConvyRequestException("A gallery is downloaded whole: it has no files to select.");
         }
 
+        var downloadsPath = GetRequiredDownloadsPath("gallery.downloads_path");
         var itemRef = GetItemRef(gallery);
         var existing = await Store.GetAsync(itemRef, cancellationToken).ConfigureAwait(false);
         var folder = SafeName(gallery.Title);
@@ -49,7 +51,7 @@ public sealed class GalleryDownloader : BuiltInDownloaderBase<GalleryDownload>
             Title = gallery.Title,
             Folder = folder,
             FileName = folder + ".cbz",
-            SavePath = Path.Combine(DownloadsPath, SafeName(gallery.SourceId), Key(gallery.ContentId)),
+            SavePath = Path.Combine(downloadsPath, SafeName(gallery.SourceId), Key(gallery.ContentId)),
             Category = options.Category,
             PagesTotal = gallery.PageCount,
             State = BuiltInDownloadState.Queued,

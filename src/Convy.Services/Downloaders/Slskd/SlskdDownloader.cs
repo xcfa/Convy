@@ -36,7 +36,7 @@ public sealed class SlskdDownloader : IDownloader
 
     private readonly ConcurrentDictionary<Guid, CachedDestination> _batchDestinations = new();
 
-    private string? _downloadsPath;
+    private DiscoveredDownloadsPath? _discoveredDownloadsPath;
 
     public SlskdDownloader(SlskdClient client, TimeProvider timeProvider, ILogger<SlskdDownloader> logger)
         : this(client, timeProvider, logger, DefaultBatchDestinationTtl, DefaultMaxBatchDestinations)
@@ -375,18 +375,27 @@ public sealed class SlskdDownloader : IDownloader
 
     private async Task<string> GetDownloadsPathAsync(CancellationToken cancellationToken)
     {
-        if (_downloadsPath is { } cached)
+        var options = _client.Options;
+        if (!string.IsNullOrWhiteSpace(options.DownloadsPath))
         {
-            return cached;
+            return options.DownloadsPath.Trim();
         }
 
-        var path = _client.Options.DownloadsPath
-                   ?? await _client.GetDownloadsDirectoryAsync(cancellationToken).ConfigureAwait(false)
+        var urlKey = options.Url?.Trim().TrimEnd('/') ?? string.Empty;
+        var cached = Volatile.Read(ref _discoveredDownloadsPath);
+        if (cached is not null && string.Equals(cached.Url, urlKey, StringComparison.OrdinalIgnoreCase))
+        {
+            return cached.Path;
+        }
+
+        var path = await _client.GetDownloadsDirectoryAsync(cancellationToken).ConfigureAwait(false)
                    ?? throw new InvalidOperationException("slskd did not report its downloads directory; set SLSKD__DOWNLOADSPATH.");
 
-        _downloadsPath = path;
+        Volatile.Write(ref _discoveredDownloadsPath, new DiscoveredDownloadsPath(urlKey, path));
         return path;
     }
+
+    private sealed record DiscoveredDownloadsPath(string Url, string Path);
 
     /// <summary>The subfolder part of a relative path ('/'-separated), empty for the folder itself.</summary>
     private static string SubfolderOf(string relativePath)
