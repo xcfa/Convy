@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "dev:mock": "vite --mode mock",
     "storybook": "storybook dev --host 127.0.0.1 --port 6006",
     "build-storybook": "storybook build",
@@ -18,15 +19,19 @@
   },
   "devDependencies": {
     "@storybook/react-vite": "^11.1.0",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.2",
+    "jsdom": "^31.3.0",
     "msw": "^3.0.13",
     "openapi-typescript": "^7.13.0",
     "storybook": "^11.1.0",
     "typescript": "~7.1.0",
     "typescript-v5": "npm:typescript@^5.9.3",
-    "vite": "~8.3.7"
+    "vite": "~8.3.7",
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "openapi-typescript": {
